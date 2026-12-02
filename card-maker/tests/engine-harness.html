@@ -7,10 +7,11 @@
      generated photos and a generated tone, so the test needs no real media. -->
 </head>
 <body style="margin:0">
-<iframe id="card" title="card" src="../engine/card.html?preview" style="width:390px;height:844px;border:0"></iframe>
+<iframe id="card" title="card" src="../engine/card.html?preview=1" style="width:390px;height:844px;border:0"></iframe>
 <script>
 'use strict';
 window.log = [];
+window.frameId = 1;      // the ?preview=<n> of the iframe; the engine echoes it in every message
 window.addEventListener('message', function (e) { if (e.origin === location.origin) window.log.push(e.data); });
 
 // a photo: gradient + a big label, as a JPEG blob URL
@@ -75,11 +76,13 @@ window.buildConfig = async function (over) {
   return Object.assign(cfg, over || {});
 };
 
+// cfgOver: replaces top-level config keys; msgOver: replaces message fields (e.g. {cover:false, animate:false, anchor:'venue'})
 window.render = async function (cfgOver, msgOver) {
   var cfg = await window.buildConfig(cfgOver);
-  var css = new Blob([':root{--d800:17, 30, 66;--arch-path:"M0,150 V50 A50,50 0 0 1 100,50 V150 Z"}'], { type: 'text/css' });
   document.getElementById('card').contentWindow.postMessage(Object.assign({
-    type: 'wcm:render', config: cfg, templateHref: URL.createObjectURL(css), inkSrc: '', cover: true, scrollY: 0, music: true
+    type: 'wcm:render', id: window.frameId, config: cfg,
+    templateHref: new URL('fixtures/engine-navy.css', location.href).href,   // absolute and same-origin (SPEC §3.1)
+    inkSrc: '', cover: true, scrollY: 0, music: true
   }, msgOver || {}), location.origin);
 };
 </script>

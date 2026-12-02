@@ -6,10 +6,16 @@
    limited to http(s); media URLs to relative paths, blob:, data:image|audio or
    http(s).
 
-   Preview mode — card.html?preview inside a same-origin iframe:
-     page → parent  {type:'wcm:ready'}
-     parent → page  {type:'wcm:render', config, templateHref, inkSrc, cover, scrollY, music}
-     page → parent  {type:'wcm:rendered', height}   then {type:'wcm:scroll', y} while scrolling
+   Preview mode — card.html?preview=<n> inside a same-origin iframe (n: a new
+   number for every load; every message the page sends carries id:n):
+     page → parent  {type:'wcm:ready', id}
+     parent → page  {type:'wcm:render', id, config, templateHref, inkSrc, cover, animate, music, scrollY, anchor}
+     page → parent  {type:'wcm:rendered', id, height}  (after fonts + the first photo, ≤ 1.5 s)
+                    {type:'wcm:scroll', id, y}         while scrolling
+                    {type:'wcm:error', id, what:'template', href}  when the design stylesheet fails
+   cover (false): show the tap-to-open cover · animate (true): false = final state at once
+   (no entrance, no fade-ins, no petal burst) · music (false): may the song start on opening ·
+   anchor: invite|date|events|venue|moments|rsvp (wins over scrollY).
    One render per page load; reload the iframe to render again.
    ===================================================================== */
 (function () {
@@ -18,7 +24,9 @@
   var doc = document;
   var root = doc.documentElement;
   root.classList.add('js');
-  var PREVIEW = /[?&]preview(?:[=&]|$)/.test(location.search);
+  var PREVIEW_M = /[?&]preview(?:=(\d{1,9}))?(?:&|$)/.exec(location.search);
+  var PREVIEW = !!PREVIEW_M;
+  var PREVIEW_ID = PREVIEW_M && PREVIEW_M[1] ? +PREVIEW_M[1] : 0;
 
   // links (maps): http(s) only
   function safeLink(u) {
@@ -44,6 +52,9 @@
     var $ = function (s, c) { return (c || doc).querySelector(s); };
     var $$ = function (s, c) { return Array.prototype.slice.call((c || doc).querySelectorAll(s)); };
     var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // still: the builder re-renders after every edit, so everything appears in its final state at once
+    var STILL = !!opts.still;
+    if (STILL) root.classList.add('wcm-still');
     var rand = function (a, b) { return a + Math.random() * (b - a); };
     var clamp = function (v, a, b) { return Math.max(a, Math.min(b, v)); };
     var esc = function (s) {
@@ -75,14 +86,25 @@
       if (!p || typeof p !== 'object') return '';
       return safeMedia(big ? (p.l || p.s) : (p.s || p.l));
     }
+    // focus point: photos[id].f = [x, y] in % → which part stays visible when the photo is cropped
+    function focus(id) {
+      var p = own(PHOTOS, id) ? PHOTOS[id] : null;
+      var f = p && typeof p === 'object' ? p.f : null;
+      if (!Array.isArray(f) || f.length !== 2) return '';
+      var x = +f[0], y = +f[1];
+      if (!isFinite(x) || !isFinite(y)) return '';
+      return clamp(Math.round(x), 0, 100) + '% ' + clamp(Math.round(y), 0, 100) + '%';
+    }
     function photo(id, opts) {
       opts = opts || {};
       var sm = psrc(id), lg = psrc(id, true);
       if (!sm) return '';
+      var style = opts.style != null ? opts.style : (focus(id) ? 'object-position:' + focus(id) : '');
       return '<img src="' + esc(sm) + '"' +
         (lg && lg !== sm ? ' srcset="' + esc(sm) + ' 800w, ' + esc(lg) + ' 1600w"' : '') +
         ' sizes="' + (opts.sizes || '100vw') + '"' +
         ' alt="' + esc(opts.alt == null ? ALT : opts.alt) + '"' +
+        (style ? ' style="' + esc(style) + '"' : '') +
         (opts.eager ? ' fetchpriority="high"' : ' loading="lazy"') +
         ' decoding="async" draggable="false" />';
     }
@@ -429,12 +451,16 @@
       if (typeof cfg === 'string') cfg = { tall: cfg };
       var tall = cfg.tall || cfg.wide;
       var wide = cfg.wide || cfg.tall;
+      var img = photo(tall, { alt: '', style: (focus(tall) ? '--fp:' + focus(tall) + ';' : '') + (focus(wide) ? '--fp-w:' + focus(wide) : '') });
+      if (!img) return '';
       return '<picture>' +
         (psrc(wide, true) ? '<source media="(min-width: 900px)" srcset="' + esc(psrc(wide, true)) + '" />' : '') +
-        photo(tall, { alt: '' }) + '</picture>';
+        img + '</picture>';
     }
     $('#quoteBg').innerHTML = backdrop(W.quotePhoto);
     $('#closingBg').innerHTML = backdrop(W.closingPhoto);
+    // no photo behind the quote: a compact band instead of a tall empty block
+    if (!$('#quoteBg').firstChild) $('#quote').classList.add('quote--plain');
 
     /* =====================================================================
        GALLERY
@@ -452,9 +478,12 @@
         photo(id, { sizes: sizes }) + '</button>';
     }
     var gallery = $('#gallery');
-    gallery.innerHTML = (Array.isArray(W.gallery) ? W.gallery : []).map(function (ch, ci) {
+    var shownAlbums = 0;
+    gallery.innerHTML = (Array.isArray(W.gallery) ? W.gallery : []).map(function (ch) {
+      if (!ch || typeof ch !== 'object') return '';
       var ids = (Array.isArray(ch.photos) ? ch.photos : []).filter(function (id) { return !!psrc(id); });
       if (!ids.length) return '';
+      var ci = shownAlbums++;
       var body = '';
       if (ch.layout === 'ribbon') {
         var half = Math.ceil(ids.length / 2);
@@ -497,6 +526,7 @@
         (ch.note ? '<p class="chapter__note" data-reveal>' + esc(ch.note) + '</p>' : '') +
         body + '</div>';
     }).join('');
+    if (!shownAlbums) $('#moments').hidden = true;   // no photos to show: no empty "Our Moments" (and no dock link)
 
     /* coverflow: scale / tilt cards by their distance from centre */
     $$('.cflow').forEach(function (cf) {
@@ -737,6 +767,8 @@
       var rb = $('#rsvpBtn');
       rb.href = 'https://wa.me/' + wa + '?text=' + encodeURIComponent('Namaste! I would love to join the wedding celebrations of ' + NAMES + '.');
       rb.hidden = false;
+    } else {
+      $('#rsvp').setAttribute('data-nav', 'Blessings');
     }
     $('#shareBtn').addEventListener('click', function () {
       var url = location.href.split('#')[0].split('?')[0];
@@ -815,7 +847,7 @@
           }
         });
       }, { threshold: 0.12, rootMargin: '0px 0px -7% 0px' });
-      revealEls.forEach(function (el) { revealIO.observe(el); });
+      revealEls.forEach(function (el) { if (STILL) el.classList.add('is-in'); else revealIO.observe(el); });
 
       var navIO = new IntersectionObserver(function (entries) {
         entries.forEach(function (en) {
@@ -1093,7 +1125,7 @@
         gate.classList.add('is-open');
         setTimeout(function () { gate.remove(); }, 2200);
       }
-      petals.burst(window.innerWidth < 700 ? 38 : 70);
+      if (!STILL) petals.burst(window.innerWidth < 700 ? 38 : 70);
       startHero();
       musicWanted = !PREVIEW || !!opts.music;   // the opening tap is the gesture browsers need before sound may start
       musicUpdate();
@@ -1133,6 +1165,8 @@
     }, { passive: false });
 
     root.setAttribute('data-ready', '1');
+    // after the first frames, normal transitions come back (taps, the photo viewer, the music button)
+    if (STILL) setTimeout(function () { root.classList.remove('wcm-still'); }, 400);
   }
 
   /* ---------- start: real config, builder preview, or a friendly message ---------- */
@@ -1144,24 +1178,45 @@
     boot(window.WEDDING);
   } else if (PREVIEW && window.parent && window.parent !== window) {
     var started = false;
+    var post = function (msg) {
+      msg.id = PREVIEW_ID;
+      try { window.parent.postMessage(msg, location.origin); } catch (e) { /* parent gone */ }
+    };
     window.addEventListener('message', function (ev) {
       if (ev.origin !== location.origin || ev.source !== window.parent) return;
       var d = ev.data;
       if (started || !d || d.type !== 'wcm:render' || !d.config || typeof d.config !== 'object') return;
+      if (PREVIEW_ID && d.id != null && +d.id !== PREVIEW_ID) return;   // meant for an earlier load of this frame
       started = true;
-      var go = function () {
-        boot(d.config, { music: !!d.music, skipCover: !d.cover });
+      var href = typeof d.templateHref === 'string' ? safeMedia(d.templateHref) : '';
+      var go = function (templateFailed) {
+        var cover = d.cover === true;
+        boot(d.config, { music: d.music === true, skipCover: !cover, still: d.animate === false });
+        if (templateFailed) post({ type: 'wcm:error', what: 'template', href: href });
         if (d.inkSrc && typeof d.inkSrc === 'string') {
           var ink = safeMedia(d.inkSrc);
           Array.prototype.forEach.call(doc.querySelectorAll('img.watermark'), function (im) { im.src = ink; });
         }
-        var y = +d.scrollY || 0;
-        if (y > 0) {
-          window.scrollTo({ top: y, left: 0, behavior: 'instant' });
+        // where the preview opens: a section (anchor) or the previous scroll position
+        if (!cover) {
+          var a = typeof d.anchor === 'string' && /^(invite|date|events|venue|moments|rsvp)$/.test(d.anchor) ? doc.getElementById(d.anchor) : null;
+          var y = a && !a.hidden ? a.getBoundingClientRect().top + (window.pageYOffset || root.scrollTop) : (+d.scrollY || 0);
+          if (y > 0) window.scrollTo({ top: y, left: 0, behavior: 'instant' });
           window.dispatchEvent(new Event('scroll'));
         }
-        var post = function (msg) { try { window.parent.postMessage(msg, location.origin); } catch (e) { /* parent gone */ } };
-        post({ type: 'wcm:rendered', height: root.scrollHeight });
+        // "rendered" once the fonts and the first photo are ready (never later than 1.5 s)
+        var sent = false;
+        var rendered = function () {
+          if (sent) return;
+          sent = true;
+          post({ type: 'wcm:rendered', height: root.scrollHeight });
+        };
+        setTimeout(rendered, 1500);
+        var waits = [];
+        if (doc.fonts && doc.fonts.ready) waits.push(doc.fonts.ready);
+        var first = doc.querySelector('.hero__slide img');
+        if (first && first.decode) waits.push(first.decode().catch(function () {}));
+        Promise.all(waits).then(rendered, rendered);
         var t = 0;
         window.addEventListener('scroll', function () {
           if (t) return;
@@ -1170,19 +1225,18 @@
       };
       // load the template stylesheet first so fonts, colours and the arch shape are right on first paint
       var link = doc.getElementById('templateCss');
-      var href = typeof d.templateHref === 'string' ? safeMedia(d.templateHref) : '';
       if (link && href && link.getAttribute('href') !== href) {
         var done = false;
-        var once = function () { if (!done) { done = true; go(); } };
-        link.addEventListener('load', once);
-        link.addEventListener('error', once);
-        setTimeout(once, 2500);
+        var once = function (failed) { if (!done) { done = true; go(failed); } };
+        link.addEventListener('load', function () { once(false); });
+        link.addEventListener('error', function () { once(true); });
+        setTimeout(function () { once(false); }, 2500);
         link.setAttribute('href', href);
       } else {
-        go();
+        go(!!d.templateHref && !href);
       }
     });
-    window.parent.postMessage({ type: 'wcm:ready' }, location.origin);
+    post({ type: 'wcm:ready' });
   } else {
     missing();
   }

@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <title>Send invitations — Wedding Invitation</title>
   <!-- Helper page for the family only: makes a personal link + WhatsApp message for each guest. -->
   <meta name="robots" content="noindex, nofollow" />
@@ -14,7 +15,7 @@
   <!-- the card's template recolours this page too -->
   <link rel="stylesheet" href="template.css" />
 </head>
-<body>
+<body class="wcm-send">
   <main class="card">
     <p class="eyebrow" id="side">For the family</p>
     <h1>Send an invitation</h1>
@@ -26,10 +27,12 @@
     <p class="hint">On the cover: <em id="coverPreview"></em></p>
 
     <label for="phone">Their WhatsApp number <span>(optional)</span></label>
-    <input id="phone" type="tel" inputmode="tel" placeholder="e.g. 919876543210" autocomplete="off" />
-    <p class="hint">With country code. Leave empty to choose the chat inside WhatsApp.</p>
+    <input id="phone" type="tel" inputmode="tel" placeholder="e.g. 98765 43210" autocomplete="off" />
+    <p class="hint" id="phoneHint">A 10-digit mobile number is fine. Leave it empty to choose the chat inside WhatsApp.</p>
+    <p class="hint hint--warn" id="phoneBad" hidden></p>
 
     <label for="msg">Message wording</label>
+    <p class="notice" id="changed" hidden>The invitation details have changed since you edited this message. <button type="button" class="linkbtn" id="useNew">Use the new message</button></p>
     <textarea id="msg" rows="14" spellcheck="true"></textarea>
     <p class="hint">Edit freely &mdash; your wording is remembered on this device. Keep <em>{name}</em> and <em>{link}</em> where the name and the link should go. <button type="button" class="linkbtn" id="reset">Reset wording</button></p>
 

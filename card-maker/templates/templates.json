@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "default": "royal",
+  "templates": [
+    {
+      "id": "royal",
+      "name": "Royal Maroon",
+      "description": "Deep maroon and gold — the classic look",
+      "themeColor": "#4E1016",
+      "ink": "#8A2A24",
+      "thumb": "thumbs/royal.jpg",
+      "effects": { "petals": true, "toran": true, "sparkles": true },
+      "petals": [["#ffe08a", "#f5a81c"], ["#ffc247", "#e8730c"], ["#ffd257", "#f08c12"], ["#ff9d7a", "#c9382f"], ["#fff3d2", "#efcf8c"]]
+    }
+  ]
+}

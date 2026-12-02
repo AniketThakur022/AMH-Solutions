@@ -3,6 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <!-- card policy (the publish server also sends it as a header, with frame-ancestors) -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <!-- @meta  (the builder / server replaces everything up to /@meta with the card's own title, link preview and icon) -->
   <title>Wedding Invitation</title>
   <meta name="description" content="With the blessings of our families, we invite you to celebrate our wedding." />
@@ -19,7 +21,7 @@
   <link rel="stylesheet" id="templateCss" href="template.css" />
   <noscript><style>.gate{display:none}html.is-locked,html.is-locked body{overflow:auto;height:auto}</style></noscript>
 </head>
-<body>
+<body class="wcm-card">
 
   <!-- =============== COVER (tap to open) =============== -->
   <div class="gate" id="gate">

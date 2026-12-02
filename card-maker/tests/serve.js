@@ -1,5 +1,5 @@
 // Tiny static file server for the tests (supports HTTP Range, which browsers need to seek in audio).
-// Usage from a test:   const { serve } = require('./serve');  const srv = await serve(rootDir, port);  …  srv.close();
+// Usage from a test:   const { serve, staticHandler } = require('./serve');  const srv = await serve(rootDir, port);  …  srv.close();
 // Or from a shell:     node card-maker/tests/serve.js <rootDir> <port>
 'use strict';
 const http = require('http');
@@ -14,9 +14,10 @@ const TYPES = {
   '.webm': 'audio/webm', '.txt': 'text/plain; charset=utf-8', '.zip': 'application/zip', '.ico': 'image/x-icon'
 };
 
-function serve(root, port) {
+// staticHandler(root) → (req, res) => void   (reusable by other test servers, e.g. fixtures/mock-api.js)
+function staticHandler(root) {
   root = path.resolve(root);
-  const server = http.createServer((req, res) => {
+  return (req, res) => {
     let rel;
     try { rel = decodeURIComponent(new URL(req.url, 'http://x').pathname); } catch (e) { res.writeHead(400); return res.end(); }
     let file = path.join(root, rel);
@@ -39,14 +40,18 @@ function serve(root, port) {
       if (req.method === 'HEAD') return res.end();
       fs.createReadStream(file).pipe(res);
     });
-  });
+  };
+}
+
+function serve(root, port) {
+  const server = http.createServer(staticHandler(root));
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => resolve(server));
   });
 }
 
-module.exports = { serve };
+module.exports = { serve, staticHandler };
 
 if (require.main === module) {
   const [root, port] = process.argv.slice(2);

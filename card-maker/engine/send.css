@@ -50,6 +50,8 @@ textarea { resize: vertical; min-height: 220px; }
 input:focus, textarea:focus, .btn:focus-visible, .linkbtn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .hint { margin-top: 6px; font-size: 16.5px; line-height: 1.4; color: var(--ink-soft); }
 .hint em { color: var(--maroon-700); font-weight: 500; }
+.hint--warn { color: #8a1c1c; font-weight: 500; }
+.notice { margin: 8px 0 10px; padding: 12px 14px; border-radius: 10px; background: #fff4d6; border: 1px solid var(--gold); font-size: 16.5px; line-height: 1.45; color: var(--ink); }
 .linkbtn { font: inherit; color: var(--maroon-700); background: none; border: 0; border-bottom: 1px solid var(--gold); cursor: pointer; padding: 0; }
 h2 { margin: 28px 0 8px; font-family: var(--f-caps); font-weight: 500; font-size: 12.5px; letter-spacing: .26em; text-transform: uppercase; color: var(--maroon-700); }
 .out {

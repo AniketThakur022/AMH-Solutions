@@ -1,0 +1,7 @@
+/* Test-only design for tests/engine.test.js: a navy tone and a plain round arch.
+   Same-origin on purpose — the card's CSP does not allow blob: stylesheets. */
+:root {
+  --d800: 17, 30, 66;
+  --arch-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 150' preserveAspectRatio='none'%3E%3Cpath d='M0,150 V50 A50,50 0 0 1 100,50 V150 Z'/%3E%3C/svg%3E");
+  --arch-path: "M0,150 V50 A50,50 0 0 1 100,50 V150 Z";
+}
