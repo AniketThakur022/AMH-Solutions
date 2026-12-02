@@ -903,6 +903,9 @@ MAX_FILES_PER_CARD = 200
 STATE_MAX = 300 * KB
 REQUEST_JSON_MAX = 400 * KB
 UNCOMMITTED_TTL = 48 * HOUR
+SHA256_RE = re.compile(r'[0-9a-f]{64}')
+COMMIT_FILES_MAX = 250          # entries of a commit's `files` (a card references at most 60 × 2 photos + song + og.jpg)
+PENDING_OG_KEEP = 4             # uploaded og.jpg files waiting for a commit, per card (the newest are kept)
 
 
 def referenced_files(config, og=None):
@@ -916,6 +919,18 @@ def referenced_files(config, og=None):
     if og is True:
         names.append('og.jpg')
     return names
+
+
+def file_sha256(path):
+    """Hex SHA-256 of a file's bytes, or None when it cannot be read (e.g. it does not exist)."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(256 * KB), b''):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 def same_bytes(path_a, path_b):
@@ -1337,6 +1352,37 @@ class Store:
         """Path of a stored file; `name` must already have matched UPLOAD_RE."""
         return os.path.join(self.media_dir(slug), *name.split('/'))
 
+    # ---------- og.jpg uploads waiting for their commit ----------
+    def pending_dir(self, slug):
+        return os.path.join(self.media_dir(slug), 'pending')
+
+    def pending_og_path(self, slug, sha):
+        """Where an uploaded og.jpg of a published card waits until a commit names its SHA-256
+        (`sha` must already have matched SHA256_RE). Never served, never listed in `stored`."""
+        return os.path.join(self.pending_dir(slug), 'og-' + sha + '.jpg')
+
+    def prune_pending(self, slug, keep):
+        """Keeps only the `keep` newest waiting og.jpg files of a card (caller holds the lock)."""
+        folder = self.pending_dir(slug)
+        try:
+            names = [n for n in os.listdir(folder) if n.startswith('og-')]
+        except OSError:
+            return
+        def mtime(n):
+            try:
+                return os.path.getmtime(os.path.join(folder, n))
+            except OSError:
+                return 0.0
+        for n in sorted(names, key=mtime, reverse=True)[keep:]:
+            try:
+                os.unlink(os.path.join(folder, n))
+            except OSError:
+                pass
+
+    def clear_pending(self, slug):
+        """After a commit every waiting og.jpg is either live now or belongs to an older attempt."""
+        shutil.rmtree(self.pending_dir(slug), ignore_errors=True)
+
     def recompute_bytes(self, slug):
         total = 0
         for folder, _dirs, files in os.walk(self.card_dir(slug)):
@@ -1427,7 +1473,8 @@ class Store:
             except CardGone:
                 self.purge_files(slug)
                 stats['expired'] += 1
-        # folders without a row (left by a crash) and stale temp files of interrupted uploads
+        # folders without a row (left by a crash), stale temp files of interrupted uploads, and og.jpg
+        # uploads whose commit never came (media/pending/)
         try:
             names = os.listdir(self.cards_dir)
         except FileNotFoundError:
@@ -1445,16 +1492,35 @@ class Store:
                     shutil.rmtree(folder, ignore_errors=True)
                     stats['orphans'] += 1
                 continue
+            stale_waiting = []
             for sub, _dirs, files in os.walk(folder):
+                waiting = os.path.basename(sub) == 'pending'
                 for f in files:
-                    if f.startswith('.tmp-'):
+                    if f.startswith('.tmp-') or waiting:
                         p = os.path.join(sub, f)
                         try:
-                            if os.path.getmtime(p) <= now - DAY:
+                            if os.path.getmtime(p) > now - DAY:
+                                continue
+                            if waiting:
+                                stale_waiting.append(p)
+                            else:
                                 os.unlink(p)
                                 stats['tempFiles'] += 1
                         except OSError:
                             pass
+            if stale_waiting:
+                # waiting og.jpg files count in the card's bytes, and a commit may be promoting one right now
+                try:
+                    with self.lock(name):
+                        for p in stale_waiting:
+                            try:
+                                os.unlink(p)
+                                stats['tempFiles'] += 1
+                            except OSError:
+                                pass
+                        self.recompute_bytes(name)
+                except CardGone:
+                    pass
         cur = db.execute('DELETE FROM counters WHERE win < ?', (now - 2 * DAY,))
         stats['counters'] = cur.rowcount
         return stats
@@ -1483,7 +1549,19 @@ SITE_ENGINE_FILES = {
     'send.html': 'text/html', 'card.css': 'text/css', 'card.js': 'text/javascript', 'send.css': 'text/css',
     'send.js': 'text/javascript', 'ornaments/mandala.svg': 'image/svg+xml',
 }
+# The files of a published card that the card maker itself loads from its own address. Its CSP allows
+# only 'self' (connect-src, img-src, media-src), so with CARD_BASE_URL set a redirect to the card
+# address would be blocked: opening a card from its private link downloads the photos, the preview and
+# backups use the published -1600.jpg and song, and deleting a card asks for template.css to find out
+# whether the card is gone (404 / 410, like every file of the card). Nothing else of a card — its pages,
+# config.js, scripts, og.jpg — is served on the card maker's address (308 to the card address).
+SITE_ASSET_PATH = re.compile(
+    r'/c/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/'
+    r'(?:template\.css|photos/p[0-9]{1,4}-(?:800|1600)\.jpg|music/m[0-9]{1,4}\.(?:mp3|m4a|aac))')
 QS_SAFE = "!$&'()*+,;=:@/?%"
+# characters kept as they are when a decoded request path is put into a redirect (everything else,
+# '%', spaces, CR/LF and non-ASCII included, is percent-encoded again)
+PATH_SAFE = "/!$&'()*+,;=:@~"
 
 MSG = {
     'not_found': 'This card could not be found. Please check the link — or the card may have been removed.',
@@ -1756,8 +1834,12 @@ def create_app(env=None, dev=False, quiet=False):
         if settings.split_origins:
             on_card_host = request.host.lower() == settings.card_netloc
             if path.startswith('/c/') or path == '/c':
-                if not on_card_host:
-                    target = settings.card_base_url + path
+                # on the card maker's address only the photos, the song and template.css of a card are
+                # served (see SITE_ASSET_PATH); its pages and everything else go to the card address.
+                # The path is decoded here: it is encoded again, so a %0d%0a in it cannot break the
+                # Location header (werkzeug refuses that with a 500).
+                if not on_card_host and not SITE_ASSET_PATH.fullmatch(path):
+                    target = settings.card_base_url + urllib.parse.quote(path, safe=PATH_SAFE)
                     if request.query_string:
                         target += '?' + urllib.parse.quote(request.query_string, safe=QS_SAFE)
                     return redirect(target, 308)
@@ -1940,6 +2022,15 @@ def create_app(env=None, dev=False, quiet=False):
 
     @app.put('/api/cards/<slug:slug>/files/<path:name>')
     def put_file(slug, name):
+        """One file of a card (§8.1) → 200 {sha256, size}: the SHA-256 (hex) and length of the bytes
+        received. The card maker names these hashes in its commit (`files`), so the server checks that
+        the files going live are exactly the ones this phone sent (another phone may have stored other
+        bytes under the same name — photo and song ids are counted per phone).
+        * A file the live card uses never changes: different bytes → 409 changed. (Guests' browsers keep
+          photos and songs for a day, and other phones keep their addresses.)
+        * og.jpg of a published card waits in media/pending/ until a commit names its SHA-256, so the
+          live card's link-preview picture only changes together with the version it belongs to.
+        Before the first commit nothing is public, and og.jpg is stored at once like the other files."""
         require_csrf()
         require_publishing()
         row = authorize(slug)
@@ -1961,20 +2052,24 @@ def create_app(env=None, dev=False, quiet=False):
         if cl < 4:
             raise ApiError(400, 'invalid', MSG['file_type_jpeg'] if kind == 'jpeg' else MSG['file_type_music'])
         dest = store.media_path(slug, name)
+        is_og = name == 'og.jpg'
 
-        def quota_check(row_now, size):
-            try:
-                existing = os.path.getsize(dest)
-            except OSError:
-                existing = 0
-                if len(store.stored_files(slug)) >= MAX_FILES_PER_CARD:
-                    raise ApiError(413, 'too_large', MSG['too_many_files']) from None
+        def quota_check(row_now, size, waits):
+            # `waits`: the bytes go to media/pending/ (a new file next to the live og.jpg)
+            existing = 0
+            if not waits:
+                try:
+                    existing = os.path.getsize(dest)
+                except OSError:
+                    existing = 0
+                    if len(store.stored_files(slug)) >= MAX_FILES_PER_CARD:
+                        raise ApiError(413, 'too_large', MSG['too_many_files']) from None
             if row_now['bytes'] - existing + size > settings.max_card_bytes:
                 raise ApiError(413, 'too_large', MSG['card_full'])
             if store.total_bytes() - existing + size > settings.max_data_bytes:
                 raise ApiError(507, 'full', MSG['full'])
 
-        quota_check(row, cl)                               # from Content-Length, before reading
+        quota_check(row, cl, is_og and bool(row['committed']))      # from Content-Length, before reading
         folder = os.path.dirname(dest)
         try:
             fd, tmp = tempfile.mkstemp(prefix='.tmp-', dir=folder)
@@ -1983,6 +2078,7 @@ def create_app(env=None, dev=False, quiet=False):
         try:
             head = b''
             got = 0
+            digest = hashlib.sha256()
             with os.fdopen(fd, 'wb') as f:
                 while got < cl:
                     chunk = request.stream.read(min(64 * KB, cl - got))
@@ -1991,6 +2087,7 @@ def create_app(env=None, dev=False, quiet=False):
                     if len(head) < 64:
                         head += chunk[:64 - len(head)]
                     f.write(chunk)
+                    digest.update(chunk)
                     got += len(chunk)
                 f.flush()
                 os.fsync(f.fileno())
@@ -2001,31 +2098,44 @@ def create_app(env=None, dev=False, quiet=False):
                     raise ApiError(400, 'invalid', MSG['file_type_jpeg'])
             elif sniff_audio(head) != kind:
                 raise ApiError(400, 'invalid', MSG['file_type_music'])
+            sha = digest.hexdigest()
             with store.lock(slug):
                 row = reauthorize(slug, row['key_hash'])
                 ensure_live(row)
-                if row['committed'] and name != 'og.jpg' and os.path.exists(dest):
+                waits = is_og and bool(row['committed'])
+                if row['committed'] and not is_og and os.path.exists(dest):
                     # ids are never reused, so a file the live card shows never changes. Different bytes
                     # mean another phone made the same id for another photo: keep the live one.
                     live = store.load_config(slug, row['rev']) or {}
                     if name in referenced_files(live) and not same_bytes(dest, tmp):
                         raise ApiError(409, 'changed', MSG['changed'], rev=row['rev'], updatedAt=iso(row['updated']))
-                quota_check(row, got)
+                quota_check(row, got, waits)
                 try:
-                    os.replace(tmp, dest)
+                    if not waits:
+                        os.replace(tmp, dest)
+                        _fsync_dir(folder)
+                    elif not same_bytes(dest, tmp):                  # the live picture already: nothing waits
+                        target = store.pending_og_path(slug, sha)
+                        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                        os.replace(tmp, target)
+                        _fsync_dir(os.path.dirname(target))
+                        store.prune_pending(slug, PENDING_OG_KEEP)
                 except FileNotFoundError:
                     raise CardGone() from None
-                _fsync_dir(folder)
                 store.recompute_bytes(slug)
         finally:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
-        return Response(status=204)
+        return jsonify({'sha256': sha, 'size': got})
 
     @app.put('/api/cards/<slug:slug>')
     def commit_card(slug):
+        """A new version goes live (§8.1): {config, state, baseRev, consent, og?, force?, files?}.
+        Under the card lock: consent → baseRev (409 changed unless force) → every referenced file stored,
+        with the bytes `files` names (409 missing otherwise) → a named og.jpg waiting in media/pending/
+        replaces og.jpg → config.json/state.json → rev + 1 → unreferenced files and waiting og.jpg deleted."""
         require_csrf()
         require_publishing()
         row = authorize(slug)
@@ -2060,6 +2170,17 @@ def create_app(env=None, dev=False, quiet=False):
         og = body.get('og')
         if og is not None and not isinstance(og, bool):
             raise ApiError(400, 'invalid', MSG['json'])
+        # `files`: {name: sha256} of files this phone uploaded for this version (the answers of its PUTs).
+        # Those stored files must have exactly these bytes (else 409 missing), and a named og.jpg that waits
+        # in media/pending/ becomes the card's og.jpg. Files not named are trusted as stored (the live ones
+        # never change).
+        files = body.get('files')
+        if files is None:
+            files = {}
+        elif not (isinstance(files, dict) and len(files) <= COMMIT_FILES_MAX and all(
+                isinstance(k, str) and UPLOAD_RE.fullmatch(k) and isinstance(v, str) and SHA256_RE.fullmatch(v)
+                for k, v in files.items())):
+            raise ApiError(400, 'invalid', MSG['json'])
         force = body.get('force') is True
         consent = body.get('consent') is True
         t = now()
@@ -2077,9 +2198,23 @@ def create_app(env=None, dev=False, quiet=False):
                     if (base_rev is None and row['committed']) or (base_rev is not None and base_rev != row['rev']):
                         raise ApiError(409, 'changed', MSG['changed'], rev=row['rev'], updatedAt=iso(row['updated']))
                 stored = set(store.stored_files(slug))
-                missing = [n for n in referenced if n not in stored]
+                missing = []
+                og_waiting = None                            # media/pending/og-<sha>.jpg that goes live now
+                for n in referenced:
+                    want = files.get(n)
+                    if n == 'og.jpg' and want is not None:
+                        waiting = store.pending_og_path(slug, want)
+                        if os.path.isfile(waiting):
+                            og_waiting = waiting
+                        elif n not in stored or file_sha256(store.media_path(slug, n)) != want:
+                            missing.append(n)
+                    elif n not in stored or (want is not None and file_sha256(store.media_path(slug, n)) != want):
+                        missing.append(n)
                 if missing:
                     raise ApiError(409, 'missing', MSG['missing'], missing=missing)
+                if og_waiting:
+                    os.replace(og_waiting, store.media_path(slug, 'og.jpg'))
+                    _fsync_dir(store.media_dir(slug))
                 folder = store.card_dir(slug)
                 atomic_write(os.path.join(folder, 'config.json'),
                              json.dumps(config, ensure_ascii=True, separators=(',', ':')).encode('ascii'))
@@ -2098,6 +2233,7 @@ def create_app(env=None, dev=False, quiet=False):
                         os.unlink(store.media_path(slug, name))
                     except OSError:
                         pass
+                store.clear_pending(slug)
                 store.recompute_bytes(slug)
         except CardGone:
             raise _not_found() from None

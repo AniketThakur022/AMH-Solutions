@@ -25,6 +25,9 @@ const RETRY_DELAYS = [1000, 3000, 8000];
 const MAX_REQUEST_JSON = 400 * 1024;
 const MB = 1024 * 1024;
 const OG_MAX_BYTES = 300 * 1024;
+const SHA_RE = /^[0-9a-f]{64}$/;
+const PHOTO_ID_RE = /^p[0-9]{1,4}$/;
+const MUSIC_ID_RE = /^m[0-9]{1,4}$/;
 
 const MSG = {
   offline: 'No internet right now — your card is safe on this phone. Try again.',
@@ -47,6 +50,7 @@ const MSG = {
   photoMissing: 'A photo is missing on this phone. Please add it again in the Photos step.',
   songMissing: 'The song is missing on this phone. Please add it again in the Song step.',
   noLink: 'This card does not have a link yet.',
+  noMoreIds: 'This card cannot take any more photos or functions. Please make a new card.',
   generic: 'Something went wrong. Please try again.',
 };
 
@@ -89,6 +93,9 @@ function apiUrl(path) {
   return APP_ROOT + 'api/' + path;
 }
 
+// a photo, the song or template.css of a published card on the builder's own address: with CARD_BASE_URL
+// the server serves only these there (everything else of a card lives on the card address, which the
+// builder's CSP — 'self' only — could not load anyway)
 function publishedFileUrl(slug, name) {
   return APP_ROOT + 'c/' + slug + '/' + name;
 }
@@ -206,7 +213,8 @@ async function withRetries(attempt) {
   return r;
 }
 
-// PUT of raw bytes with XMLHttpRequest (upload progress); aborted after 45 s without progress
+// PUT of raw bytes with XMLHttpRequest (upload progress); aborted after 45 s without progress.
+// The server answers 200 {sha256, size} (older servers 204 without a body).
 function upload(path, blob, { key, type, onBytes }) {
   return new Promise((resolve) => {
     let timer = null;
@@ -458,6 +466,7 @@ async function ensureRemoteCard(store, cardId, info, config, code) {
   if (info && info.slug && info.editKey) return info;
   let next = info && info.editKey ? { ...info, pending: true } : { editKey: randomKey(), pending: true, savedAt: Date.now() };
   delete next.slug;
+  delete next.sent;                                // uploads to a card that no longer exists
   if (!(await store.savePublishInfo(cardId, next))) throw new ApiError(0, 'storage', MSG.storage);
   const body = { first: config.couple.first.name, second: config.couple.second.name };
   const r = await withRetries(() => call('POST', 'cards', { key: next.editKey, code, body }));
@@ -480,22 +489,173 @@ async function fetchRemote(info) {
   return readCard(r.data);
 }
 
-async function uploadAll(info, media, items, report, from, to) {
+/**
+ * Uploads `items` ({name, key, blob?}) one at a time, 3 tries each. The server answers each with the SHA-256
+ * of what it stored: kept in `ctx.sums` (named in the commit, so the server checks that exactly these bytes
+ * go live) and — photos and song — in the publish info's `sent` (a later attempt then trusts the stored
+ * copy instead of sending it again). `ctx.ogSent` records that og.jpg went up.
+ * @param {{store: object, cardId: string, info: object, media: object, report: Function, sums: object}} ctx
+ */
+async function uploadAll(ctx, items, from, to) {
   const n = items.length;
   for (let i = 0; i < n; i++) {
     const item = items[i];
-    const blob = item.blob || (await localBlob(media, item.key));
+    const blob = item.blob || (await localBlob(ctx.media, item.key));
     if (!blob) {
       const song = item.key.startsWith('music:');
       throw new ApiError(400, 'invalid', song ? MSG.songMissing : MSG.photoMissing, { field: song ? 'music' : 'photos' });
     }
     const label = 'Sending ' + (i + 1) + ' of ' + n;
-    const at = (bytes) => report(from + (to - from) * ((i + Math.min(1, bytes / Math.max(1, blob.size))) / n), label, { phase: 'upload', done: i, total: n });
+    const at = (bytes) => ctx.report(from + (to - from) * ((i + Math.min(1, bytes / Math.max(1, blob.size))) / n), label, { phase: 'upload', done: i, total: n });
     at(0);
-    const r = await withRetries(() => upload('cards/' + info.slug + '/files/' + item.name, blob, { key: info.editKey, type: mediaType(item.name), onBytes: at }));
+    const r = await withRetries(() => upload('cards/' + ctx.info.slug + '/files/' + item.name, blob, { key: ctx.info.editKey, type: mediaType(item.name), onBytes: at }));
     if (r.status < 200 || r.status > 299) throw errorFrom(r);
-    report(from + (to - from) * ((i + 1) / n), label, { phase: 'upload', done: i + 1, total: n });
+    const sha = r.data && typeof r.data.sha256 === 'string' && SHA_RE.test(r.data.sha256) ? r.data.sha256 : '';
+    if (item.name === 'og.jpg') ctx.ogSent = true;
+    if (sha) ctx.sums[item.name] = sha;
+    else delete ctx.sums[item.name];                       // a server that does not say: nothing to check
+    if (sha && item.name !== 'og.jpg') await remember(ctx, item.name, sha);
+    ctx.report(from + (to - from) * ((i + 1) / n), label, { phase: 'upload', done: i + 1, total: n });
   }
+}
+
+// notes in the publish info that this upload went through (`sent`: name → sha256, until the next commit)
+async function remember(ctx, name, sha) {
+  ctx.info = { ...ctx.info, sent: { ...(isObj(ctx.info.sent) ? ctx.info.sent : {}), [name]: sha } };
+  await ctx.store.savePublishInfo(ctx.cardId, ctx.info);   // false (phone full): the next attempt sends it again
+}
+
+const idNumber = (id) => +String(id).slice(1);
+
+// a state's well-formed photo entries by id
+function photosById(st) {
+  const out = new Map();
+  for (const p of isObj(st) && Array.isArray(st.photos) ? st.photos : []) {
+    if (isObj(p) && typeof p.id === 'string' && PHOTO_ID_RE.test(p.id) && !out.has(p.id)) out.set(p.id, p);
+  }
+  return out;
+}
+
+// a state's song entry, or null
+function songOf(st) {
+  const m = isObj(st) && isObj(st.music) ? st.music : null;
+  return m && typeof m.id === 'string' && MUSIC_ID_RE.test(m.id) && typeof m.ext === 'string' ? m : null;
+}
+
+const samePhoto = (a, b) => a.sig === b.sig && a.w === b.w && a.h === b.h;
+const sameSong = (a, b) => a.id === b.id && a.ext === b.ext && a.size === b.size && a.name === b.name;
+
+/**
+ * Names of the online card's files that already hold this phone's photos and song: the online version
+ * (GET's committed state) has the same photo (id, sig, w, h) or song (id, ext, size, name). A file the live
+ * card uses never changes on the server, so these need no upload and no check.
+ * @returns {Set<string>}
+ */
+function liveSameFiles(state, remote) {
+  const out = new Set();
+  if (!remote.committed || !isObj(remote.state)) return out;
+  const theirs = photosById(remote.state);
+  for (const [id, p] of photosById(state)) {
+    const t = theirs.get(id);
+    if (t && samePhoto(p, t)) out.add('photos/' + id + '-800.jpg').add('photos/' + id + '-1600.jpg');
+  }
+  const a = songOf(state);
+  const b = songOf(remote.state);
+  if (a && b && sameSong(a, b)) out.add('music/' + a.id + '.' + a.ext);
+  return out;
+}
+
+const mediaKeysOfId = (id) => (id[0] === 'p' ? ['photo:' + id + ':t', 'photo:' + id + ':s', 'photo:' + id + ':l'] : ['music:' + id]);
+
+// every reference to a renamed photo or song id in a state, changed in place
+function renameInState(state, map) {
+  const ren = (id) => (typeof id === 'string' && Object.hasOwn(map, id) ? map[id] : id);
+  if (Array.isArray(state.photos)) for (const p of state.photos) if (isObj(p)) p.id = ren(p.id);
+  if (Array.isArray(state.cover)) for (let i = 0; i < state.cover.length; i++) state.cover[i] = ren(state.cover[i]);
+  if (typeof state.invitePhoto === 'string') state.invitePhoto = ren(state.invitePhoto);
+  for (const k of ['quotePhoto', 'closingPhoto']) {
+    if (isObj(state[k])) for (const side of ['tall', 'wide']) if (typeof state[k][side] === 'string') state[k][side] = ren(state[k][side]);
+  }
+  for (const k of ['bride', 'groom']) if (isObj(state[k]) && typeof state[k].photo === 'string') state[k].photo = ren(state[k].photo);
+  if (isObj(state.music)) state.music.id = ren(state.music.id);
+}
+
+/**
+ * "Replace it with mine" (publishCard with force): photo and song ids are counted on each phone, so the
+ * online version (saved by another phone) may use one of this phone's ids for another picture or song —
+ * now, or in an earlier version whose files guests' browsers still keep (a day) and other phones still
+ * point to. A live file never changes on the server, so such a photo or song gets a fresh id here, BEFORE
+ * anything is sent: the online card stays exactly as it is until the commit, even if this attempt stops.
+ * Renamed: a photo/song whose id the online state has with other content, or (not in the online state)
+ * whose id is below the server's bound — the online `seq`, the online ids, and stored uploads this phone did
+ * not make — unless the stored files of that id are this phone's own earlier upload (`sent`).
+ * New ids start at max(seq, bound); `seq` is raised to that bound even when nothing is renamed, so later
+ * ids never repeat one either. Media are copied to the new keys, then the caller's state object is changed in
+ * place (the app keeps saving that object) and saved. The old keys are left for loadCard, which removes media
+ * of ids the saved state no longer has: nothing on screen loses its picture, and a caller that still holds
+ * the old ids loses nothing.
+ * The bytes must be on this phone (a remote entry of the old name may hold another phone's file now): a
+ * photo on the card or the song without them → ApiError 400 (photoMissing / songMissing); a photo not on
+ * the card is then left as it is (it is not sent now).
+ * @param {{store: object, cardId: string, state: object, media: object, config: object}} card
+ * @returns {Promise<object|null>} {oldId: newId} ({} when only seq changed), or null when nothing changed
+ */
+async function freshIds({ store, cardId, state, media, config }, info, remote) {
+  if (!remote.committed || !isObj(remote.state)) return null;         // nothing was ever online
+  const theirs = photosById(remote.state);
+  const theirSong = songOf(remote.state);
+  const sent = isObj(info.sent) ? info.sent : {};
+  const stored = new Set(remote.stored);
+  let bound = Number.isInteger(remote.state.seq) && remote.state.seq > 0 ? remote.state.seq : 1;
+  for (const id of theirs.keys()) bound = Math.max(bound, idNumber(id) + 1);
+  if (theirSong) bound = Math.max(bound, idNumber(theirSong.id) + 1);
+  for (const n of stored) {
+    const m = /^(?:photos\/p([0-9]{1,4})-(?:800|1600)\.jpg|music\/m([0-9]{1,4})\.(?:mp3|m4a|aac))$/.exec(n);
+    if (m && !SHA_RE.test(sent[n] || '')) bound = Math.max(bound, +(m[1] || m[2]) + 1);
+  }
+  const ownUpload = (names) => names.some((n) => stored.has(n) && SHA_RE.test(sent[n] || ''));
+  const onCard = new Set(Object.keys(isObj(config.photos) ? config.photos : {}));
+  const plan = [];
+  for (const [id, p] of photosById(state)) {
+    const t = theirs.get(id);
+    if (!(t ? !samePhoto(p, t) : idNumber(id) < bound && !ownUpload(['photos/' + id + '-800.jpg', 'photos/' + id + '-1600.jpg']))) continue;
+    if (media.isLocal('photo:' + id + ':s') && media.isLocal('photo:' + id + ':l')) plan.push(id);
+    else if (onCard.has(id)) throw new ApiError(400, 'invalid', MSG.photoMissing, { field: 'photos' });
+  }
+  const song = songOf(state);
+  if (song) {
+    const same = theirSong && theirSong.id === song.id;
+    if (same ? !sameSong(song, theirSong) : idNumber(song.id) < bound && !ownUpload(['music/' + song.id + '.' + song.ext])) {
+      if (!media.isLocal('music:' + song.id)) throw new ApiError(400, 'invalid', MSG.songMissing, { field: 'music' });
+      plan.push(song.id);
+    }
+  }
+  const seq = Number.isInteger(state.seq) && state.seq > 0 ? state.seq : 1;
+  let next = Math.max(seq, bound);
+  if (!plan.length && next === seq) return null;
+  if (next + plan.length > LIMITS.seq + 1) throw new ApiError(400, 'invalid', MSG.noMoreIds, { field: 'photos' });
+  const renamed = {};
+  for (const id of plan) renamed[id] = id[0] + next++;
+  // 1. copy the media to the new keys (if that fails nothing else has changed)
+  const made = [];
+  for (const [from, to] of Object.entries(renamed)) {
+    const a = mediaKeysOfId(from);
+    const b = mediaKeysOfId(to);
+    for (let i = 0; i < a.length; i++) {
+      if (!media.isLocal(a[i])) continue;                                // a missing thumbnail is made again later
+      const blob = await media.get(a[i]);
+      if (!blob || !(await media.set(b[i], blob))) {
+        for (const k of made) await media.delete(k);
+        throw storageFull();
+      }
+      made.push(b[i]);
+    }
+  }
+  // 2. the state, in place, then saved (if saving fails now, the app's next autosave of this object saves it)
+  renameInState(state, renamed);
+  state.seq = next;
+  await store.saveCard(cardId, state);
+  return renamed;
 }
 
 // a commit whose answer was lost may have gone through: the server then has our state at knownRev + 1.
@@ -528,7 +688,9 @@ async function commit(info, body, knownRev) {
   return r;
 }
 
-// uploads what the server asked for in a 409 {code: 'missing'}; false when it asks for something unknown
+// uploads what the server asked for in a 409 {code: 'missing'} (not stored, or stored with other bytes than
+// the commit names); the new hashes go into ctx.sums, which the commit body shares. false when it asks for
+// something unknown
 async function uploadMissing(r, ctx) {
   const names = r.data && Array.isArray(r.data.missing) ? r.data.missing.filter((n) => typeof n === 'string') : [];
   const lookup = new Map(ctx.files.map((f) => [f.name, f]));
@@ -543,7 +705,7 @@ async function uploadMissing(r, ctx) {
     } else return false;
   }
   if (!items.length) return false;
-  await uploadAll(ctx.info, ctx.media, items, ctx.report, 0.93, 0.96);
+  await uploadAll(ctx, items, 0.93, 0.96);
   return true;
 }
 
@@ -552,17 +714,27 @@ async function uploadMissing(r, ctx) {
  * 1. validates (ApiError 400 'invalid' with `field` before anything is sent);
  * 2. first time: a new edit key is saved on the phone (pending) BEFORE POST /api/cards, so a
  *    retry with the same key gets the same slug;
- * 3. uploads the photos, song and og.jpg the server does not have yet, one at a time, 3 tries
- *    each (1 s, 3 s) — so running it again after a failure only sends what is missing;
- * 4. commits {config, state (unused photos left out), baseRev, consent, og, force}; `og` says
- *    whether og.jpg belongs to this version (false lets the server delete an outdated one);
- *    a 409 'missing' uploads those files and retries once; a 409 'changed' throws ApiError;
+ * 3. uploads, one at a time with 3 tries each (1 s, 3 s), the photos, song and og.jpg the online card
+ *    does not already hold. Files the online version uses for the same photo/song are skipped (a live
+ *    file never changes). A stored file this phone sent in an earlier attempt (publish info `sent`) is
+ *    not sent again — the commit names its hash; any other stored file (e.g. another phone's unfinished
+ *    upload under the same id) is sent again;
+ * 4. commits {config, state (unused photos left out), baseRev, consent, og, files, force}; `og` says
+ *    whether og.jpg belongs to this version (false lets the server delete an outdated one); `files` names
+ *    the SHA-256 of every file this phone sent for it, so only exactly those bytes go live. A 409 'missing'
+ *    uploads those files and retries once; a 409 'changed' throws ApiError;
  * 5. saves and returns the publish info.
+ * `force: true` ("Replace it with mine", after a 409 'changed') commits over another phone's version.
+ * Photo and song ids are counted per phone, so that version may use one of this phone's ids for another
+ * picture or song: before anything is sent, those photos/songs get fresh ids (see freshIds) — the CALLER'S
+ * STATE OBJECT IS CHANGED IN PLACE AND SAVED, and the result lists them as `renamed: {old: new}` (an ApiError
+ * thrown after that carries `renamed` too). og.jpg is made again. Nothing online changes until the commit, so
+ * an interrupted force leaves the online card as it was; trying again sends only what is still missing.
  * `onProgress(fraction 0–1, label, {phase, done?, total?})`. If the info cannot be saved on the
  * phone, the returned info has `unsaved: true` (show the private link at once).
  * Calls for the same card (also rotateKey / deleteCard) run one after another.
  * @param {{store: object, cardId: string, state: object, media: object, registry: object, publishCode?: string, consent?: boolean, force?: boolean, onProgress?: Function}} opts
- * @returns {Promise<{slug: string, url: string, sendUrl: string, editUrl: string, editKey: string, rev: number, hash: string, savedAt: number, updatedAt?: *, expiresAt?: *, og?: string, unsaved?: boolean}>}
+ * @returns {Promise<{slug: string, url: string, sendUrl: string, editUrl: string, editKey: string, rev: number, hash: string, savedAt: number, updatedAt?: *, expiresAt?: *, og?: string, unsaved?: boolean, renamed?: object}>}
  */
 export async function publishCard(opts = {}) {
   requireStore(opts.store);
@@ -574,7 +746,7 @@ export async function publishCard(opts = {}) {
 async function publishNow(opts) {
   const { store, cardId, state, media, registry, publishCode, consent, force, onProgress } = opts;
   const report = reporter(onProgress);
-  const { config, sendState } = prepareCard(state, registry);
+  let { config, sendState } = prepareCard(state, registry);
   const code = cleanCode(publishCode);
   let info = await settleRotation(store, cardId, await store.loadPublishInfo(cardId));
   const committedBefore = !!(info && info.slug && !info.pending && info.rev >= 1);
@@ -592,22 +764,45 @@ async function publishNow(opts) {
     throw new ApiError(409, 'changed', MSG.changed, { rev: remote.rev, updatedAt: remote.updatedAt === null ? undefined : remote.updatedAt });
   }
   const baseRev = info.pending ? remote.rev : info.rev;
+  const forcing = force === true;
+  // "Replace it with mine": this phone's ids that another phone may have used get fresh ones first
+  const renamed = forcing ? await freshIds({ store, cardId, state, media, config }, info, remote) : null;
+  if (renamed) ({ config, sendState } = prepareCard(state, registry));
+  try {
+    return await sendAndCommit({ store, cardId, state, media, consent, force, report, config, sendState, info, remote, baseRev, renamed });
+  } catch (e) {
+    // the state was changed in place before the error: the caller should show the new ids (and save them)
+    if (renamed && Object.keys(renamed).length && e && typeof e === 'object') e.renamed = renamed;
+    throw e;
+  }
+}
 
-  const files = siteFileList(config);
+// steps 3–5 of publishCard: upload what the server lacks, commit (with `files`), save the publish info
+async function sendAndCommit({ store, cardId, state, media, consent, force, report, config, sendState, info, remote, baseRev, renamed }) {
+  const forcing = force === true;
+  const ctx = { store, cardId, info, media, report, files: siteFileList(config), og: ogTarget(config), ogBlob: null, ogSent: false, sums: {} };
   const stored = new Set(remote.stored);
-  const og = ogTarget(config);
-  const ctx = { info, media, files, og, ogBlob: null, report };
-  if (og && (!stored.has('og.jpg') || info.og !== og.sig)) ctx.ogBlob = await makeOg(media, og);
-  const items = files.filter((f) => !stored.has(f.name));
+  const live = liveSameFiles(state, remote);
+  const sent = isObj(info.sent) ? info.sent : {};
+  const items = [];
+  for (const f of ctx.files) {
+    if (live.has(f.name) && stored.has(f.name)) continue;            // online for this very photo/song already
+    if (stored.has(f.name) && SHA_RE.test(sent[f.name] || '')) ctx.sums[f.name] = sent[f.name];   // ours: checked at commit
+    else items.push(f);
+  }
+  const og = ctx.og;
+  // after another phone's save the stored og.jpg may be made from that phone's cover photo
+  const ogUnsure = forcing && !info.pending && remote.rev !== info.rev;
+  if (og && (!stored.has('og.jpg') || info.og !== og.sig || ogUnsure)) ctx.ogBlob = await makeOg(media, og);
   if (ctx.ogBlob) items.push({ name: 'og.jpg', key: 'og', blob: ctx.ogBlob });
-  await uploadAll(info, media, items, report, 0.05, 0.92);
+  await uploadAll(ctx, items, 0.05, 0.92);
 
   report(0.93, 'Saving your card', { phase: 'commit' });
-  // "og.jpg when the client says so": og true = the stored og.jpg belongs to this version; false = there
-  // is no current link-preview picture, so the server deletes a stored one (it may show a removed photo)
-  const ogCurrent = !!(og && (ctx.ogBlob || (stored.has('og.jpg') && info.og === og.sig)));
-  const body = { config, state: sendState, baseRev, consent: consent === true, og: ogCurrent };
-  if (force === true) body.force = true;
+  // "og.jpg when the client says so": og true = og.jpg belongs to this version (the one just sent, named in
+  // files, or the stored one); false = there is no current link-preview picture, so the server deletes it
+  const ogCurrent = !!(og && (ctx.ogSent || (stored.has('og.jpg') && info.og === og.sig && !ogUnsure)));
+  const body = { config, state: sendState, baseRev, consent: consent === true, og: ogCurrent, files: ctx.sums };
+  if (forcing) body.force = true;
   let r = await commit(info, body, remote.rev);
   if (r.status === 409 && r.data && r.data.code === 'missing') {
     if (!(await uploadMissing(r, ctx))) throw errorFrom(r);
@@ -616,7 +811,7 @@ async function publishNow(opts) {
   if (r.status !== 200 || !r.data) throw errorFrom(r);
 
   const d = r.data;
-  const ogNow = ogCurrent ? og.sig : '';
+  const ogNow = body.og ? og.sig : '';
   const done = {
     slug: info.slug,
     url: httpUrl(d.url) || info.url || '',
@@ -631,6 +826,7 @@ async function publishNow(opts) {
   if (typeof d.expiresAt === 'string' || typeof d.expiresAt === 'number') done.expiresAt = d.expiresAt;
   done.og = ogNow;                                  // same field order as the copy saved on the phone
   if (!(await store.savePublishInfo(cardId, done))) done.unsaved = true;
+  if (renamed && Object.keys(renamed).length) done.renamed = renamed;
   report(1, 'Done', { phase: 'done' });
   return done;
 }
@@ -807,13 +1003,21 @@ async function deleteNow(store, cardId) {
   await store.removePublishInfo(cardId);
 }
 
-// after a 404 the key may be outdated (a new private link was made elsewhere) or the card already
-// deleted (e.g. a DELETE the browser resent after the first one went through): the public page tells
+/**
+ * After a DELETE answered 404 the key may be outdated (a new private link was made elsewhere) or the
+ * card already deleted (e.g. a DELETE the browser resent after the first one went through): the
+ * published card tells. Asks for c/<slug>/template.css — one of the few files of a card the server also
+ * serves on the builder's own address when cards have their own (CARD_BASE_URL); the builder's CSP
+ * (connect-src 'self') would block a redirect to the card address. It answers like every file of the card:
+ * 404 (deleted, never published) or 410 (switched off, expired) → gone. No answer → ApiError offline.
+ * @param {string} slug
+ * @returns {Promise<boolean>}
+ */
 async function publicPageGone(slug) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), LATEST_TIMEOUT_MS);
   try {
-    const res = await fetch(publishedFileUrl(slug, ''), { method: 'HEAD', signal: ctl.signal, cache: 'no-store', credentials: 'same-origin' });
+    const res = await fetch(publishedFileUrl(slug, 'template.css'), { method: 'HEAD', signal: ctl.signal, cache: 'no-store', credentials: 'same-origin' });
     return res.status === 404 || res.status === 410;
   } catch (e) {
     throw new ApiError(0, 'offline', MSG.offline);

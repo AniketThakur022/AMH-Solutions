@@ -154,7 +154,17 @@ the same server (one nginx `server` block with both names, or two), set both
 `PUBLIC_BASE_URL` and `CARD_BASE_URL`, and the app:
 
 * gives out card links on `CARD_BASE_URL`;
-* redirects `/c/…` requests that arrive on the card maker's address to the card address;
+* serves on the card maker's address only what the card maker itself loads from a card — its
+  photos, its song and `template.css` — with the same answers and headers as on the card address.
+  Its Content-Security-Policy allows only its own origin: it downloads a card's photos when a
+  family opens their private link, shows the published photos and song in its preview and backups,
+  and checks `HEAD c/<slug>/template.css` (404 = deleted, 410 = switched off or expired) after
+  removing a card;
+* redirects (308, query string kept) everything else under `/c/` that is opened on the card
+  maker's address — `/c/<slug>`, `/c/<slug>/`, `index.html`, `send.html`, `config.js`, the
+  scripts and styles, `og.jpg`, the ornaments and any unknown name — to the card address, so no
+  other card file shares the card maker's origin (the path is percent-encoded again for the
+  `Location` header);
 * answers only `/c/…` and `/robots.txt` on the card address (the builder and the API are 404 there).
 
 ## Data, backups and restore
@@ -165,7 +175,9 @@ Everything lives in `CARD_DATA_DIR`:
 wcm.sqlite3          cards (slug, key hash, dates, revision, size, expiry, …) and rate counters (WAL mode)
 server-secret        the generated SERVER_SECRET (mode 0600), when the variable is not set
 cards/<slug>/        config.json (checked card details), state.json (the family's editable project),
-                     media/photos/p<id>-800.jpg, -1600.jpg, media/music/m<id>.<ext>, media/og.jpg, .lock
+                     media/photos/p<id>-800.jpg, -1600.jpg, media/music/m<id>.<ext>, media/og.jpg, .lock,
+                     media/pending/og-<sha256>.jpg (a new link-preview picture waiting for its save;
+                     removed by the next save, or by cleanup after a day)
 ```
 
 Back up the whole folder. For a consistent copy of the database while the server runs, use
@@ -221,13 +233,13 @@ rate_limited, full, not_found, gone, server`. An unknown card and a wrong key gi
 |---|---|
 | `GET /api/health` | `{ok:true, publish, reason?, needsCode, version:1, maxFileMb:{photo:4, music:15}, expireDays}` |
 | `POST /api/cards` + `X-Edit-Key` (+ `X-Publish-Code`), JSON `{first, second}` | `201 {slug, url, sendUrl}`; the same key again → `200` with the same card (safe retry). Not public yet. `403 code_required/code_wrong`, `429`, `507 full`. |
-| `PUT /api/cards/<slug>/files/<name>` raw bytes | `204`. `<name>`: `photos/p<id>-800.jpg` (JPEG ≤ 1.5 MB), `photos/p<id>-1600.jpg` (JPEG ≤ 4 MB), `music/m<id>.mp3|m4a|aac` (≤ 15 MB, the bytes must be that format), `og.jpg` (JPEG ≤ 300 KB). Overwrites; `400` wrong name/type, `411` no `Content-Length`, `413`, `507`. `409 changed` when the file is used by the live card and the new bytes differ (another phone made the same photo id; ids are never reused, so a real retry sends the same bytes). |
+| `PUT /api/cards/<slug>/files/<name>` raw bytes | `200 {sha256, size}`: the SHA-256 (hex) and length of the bytes received — the card maker names these hashes in its save. `<name>`: `photos/p<id>-800.jpg` (JPEG ≤ 1.5 MB), `photos/p<id>-1600.jpg` (JPEG ≤ 4 MB), `music/m<id>.mp3|m4a|aac` (≤ 15 MB, the bytes must be that format), `og.jpg` (JPEG ≤ 300 KB). Overwrites a file the live card does not use; `400` wrong name/type, `411` no `Content-Length`, `413`, `507`, `410 gone`. A file the live card uses never changes: other bytes → `409 changed {rev, updatedAt}` (another phone made the same photo or song id — ids are counted per phone and never reused, so a real retry sends the same bytes; no header changes this). After the first save, `og.jpg` is not stored at once: it waits (not served, not in `stored`; the 4 newest per card) until a save names its `sha256`, so the live link-preview picture only changes together with the version it belongs to. |
 | `GET /api/cards/<slug>` | `{slug, url, sendUrl, rev, updatedAt, committed, expiresAt, state, stored:[names]}` (`state` is `null` before the first save; `expiresAt` of an unpublished card is when it will be deleted). |
-| `PUT /api/cards/<slug>` JSON `{config, state, baseRev, consent, force?, og?}` | `200 {slug, url, sendUrl, rev, updatedAt, expiresAt}`, live at once. `400 {code:'invalid', field}` (the first problem, same rules and messages as the card maker), `400 consent` on the first save without `consent:true`, `409 changed {rev, updatedAt}` when `baseRev` is not the current revision (unless `force:true`; `baseRev` may be omitted or `null` only before the first save), `409 missing {missing:[names]}`, `413` (`state` > 300 KB or the request > 400 KB). `og:true` = og.jpg must be stored; `og:false` = delete it; omitted = keep it if stored. The design's colours, petals and CSS always come from the server's `templates/templates.json`. Files the new config does not use are deleted. |
+| `PUT /api/cards/<slug>` JSON `{config, state, baseRev, consent, force?, og?, files?}` | `200 {slug, url, sendUrl, rev, updatedAt, expiresAt}`, live at once. `400 {code:'invalid', field}` (the first problem, same rules and messages as the card maker), `400 consent` on the first save without `consent:true`, `409 changed {rev, updatedAt}` when `baseRev` is not the current revision (unless `force:true`; `baseRev` may be omitted or `null` only before the first save), `409 missing {missing:[names]}`, `413` (`state` > 300 KB or the request > 400 KB). `files` = `{name: sha256}` (≤ 250, names as for uploads, 64 lower-case hex) of the files this phone uploaded for this version: each such file must be stored with exactly those bytes, else it is listed in `missing` (another phone stored other bytes under that name) and nothing goes live; a waiting `og.jpg` named there becomes the card's. `og:true` = og.jpg must be stored (or named in `files`); `og:false` = delete it; omitted = keep it if stored. The design's colours, petals and CSS always come from the server's `templates/templates.json`. Files the new config does not use, and waiting og.jpg files, are deleted. |
 | `DELETE /api/cards/<slug>` | `204`, files removed at once. |
 | `POST /api/cards/<slug>/key` JSON `{newKey}` | `204`; the old key stops working. |
 | `GET /c/<slug>` | `308` to `/c/<slug>/`, query string kept (`?to=Sharma%20Family`). |
-| `GET /c/<slug>/<file>` | the card: `index.html`, `send.html`, `card.css`, `card.js`, `send.css`, `send.js`, `template.css`, `config.js`, `ornaments/mandala.svg`, `ornaments/mandala-ink.svg`, `og.jpg`, and only the photos and song the saved card uses. Not saved yet → 404; switched off or expired → 410. |
+| `GET /c/<slug>/<file>` | the card: `index.html`, `send.html`, `card.css`, `card.js`, `send.css`, `send.js`, `template.css`, `config.js`, `ornaments/mandala.svg`, `ornaments/mandala-ink.svg`, `og.jpg`, and only the photos and song the saved card uses. Unknown, not saved yet or deleted → 404; switched off or expired (also after its files were removed) → 410. The card maker checks `HEAD c/<slug>/template.css` to learn whether a card is still online. With `CARD_BASE_URL`, only the photos, the song and `template.css` are served on the card maker's address; everything else is redirected to the card address (see above). |
 | `GET /robots.txt` | `User-agent: *` / `Disallow:` (crawlers must see the `noindex` headers). |
 
 Headers: every response has `X-Content-Type-Options: nosniff` and
@@ -237,6 +249,9 @@ noimageindex`, `Cache-Control: no-cache` (pages, config.js, template.css, the ti
 og.jpg) or `public, max-age=86400` (photos, song) and `Cross-Origin-Resource-Policy:
 same-origin` on photos, song and og.jpg. `/c/*` and `/engine/*` carry the card
 Content-Security-Policy, `/` and `/builder/*` the builder policy (SPEC §8.9).
+Photos and songs can be cached for a day because a file name never gets other bytes: a live file
+cannot be replaced, and when two phones made the same new id ("Replace it with mine"), the card
+maker gives its own photo or song a fresh id before it sends anything.
 
 ## Tests
 
@@ -249,3 +264,20 @@ The tests use Flask's test client on temporary data folders. They also start
 `python app.py cleanup` and the development server (port 8843, or `WCM_TEST_DEV_PORT`), and —
 when Node is installed — compare the validation and page rendering with the card maker's own
 JavaScript (`builder/state.js`, `builder/site.js`) on thousands of generated cards.
+
+`card-maker/tests/real-server.test.js` runs the card maker's real publishing code
+(`builder/api.js`, `builder/store.js`) in headless Chromium against this server — once with one
+address and once with `CARD_BASE_URL` on a second address — through a small local proxy that
+also serves the test page and drops chosen requests (a save that gets no answer). Its phones run
+with the browser's HTTP cache on (no request routing), with two phones making the same new ids, an
+interrupted "Replace it with mine", another phone's unfinished upload, a third phone and a guest's
+cached copies. It needs Node, Playwright with Chromium, and a Python with Flask:
+
+```sh
+WCM_PYTHON=/path/to/venv/bin/python PORT=8876 node card-maker/tests/real-server.test.js
+# WCM_SERVER=gunicorn   run gunicorn (gthread, 2 workers) instead of the development server
+# WCM_MODES=split       only the CARD_BASE_URL run (default: single,split)
+```
+
+It uses `PORT` (the proxy) and `PORT+1` (the server) and a temporary data folder that it
+removes again. Without Flask it prints one `SKIPPED` line and exits with success.

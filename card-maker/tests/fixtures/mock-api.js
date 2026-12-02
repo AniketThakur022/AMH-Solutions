@@ -35,14 +35,25 @@
 //           silent: true closes the connection without sending a single byte instead — a browser
 //           may then resend the request by itself (as Chrome does on a reused connection).
 //     removeCard: '<slug>'    deletes a card now (as the 48-hour cleanup of unpublished cards would)
+//     disableCard: '<slug>'   switches a card off (as the admin's "disable" would): its /c/ files answer 410,
+//                             the API 410 {code:'gone'} — except DELETE, which still works for the key holder
+//     expireCard: '<slug>'    the card is past its expiry date (cleanup already removed its files): the same
+//                             answers as a switched-off card (410; DELETE 204)
 //     forgetFile: {slug, name} deletes one stored file (storage loss)
+//     cardBase: 'http://localhost:<port>' | null
+//           cards on their own address, like CARD_BASE_URL on the real server: card links use it; on any
+//           other host only a card's photos, song and template.css are served (the card maker needs those on
+//           its own address); its pages and every other name under /c/ answer 308 to the card address
+//           (query kept); on the card host only /c/… and /robots.txt are answered (everything else 404,
+//           /__mock/ aside)
 //     clearLog: true          empties the request log
 //     reset: true             forgets all cards, the log and every knob
 //   `path` is matched against the request path: '*' = any characters except '/', '**' = anything,
 //   e.g. '/api/cards', '/api/cards/*', '/api/cards/*/files/**', '/api/cards/*/files/photos/p1-800.jpg'.
-//   GET /__mock/state   {settings, cards: [{slug, committed, rev, updatedAt, expiresAt, created, first,
-//                        second, keyHash (12 hex), files: {name: {size, type, sha256}}, config, state}],
-//                        log: [{method, path, status, failed?, dropped?, t}] (the last 2000 /api/ and /c/ requests)}
+//   GET /__mock/state   {settings, cards: [{slug, committed, disabled, expired, rev, updatedAt, expiresAt, created,
+//                        first, second, keyHash (12 hex), files: {name: {size, type, sha256}}, waitingOg: [sha256…],
+//                        config, state}], log: [{method, path, host, status, failed?, dropped?, t}] (the last 2000
+//                        /api/ and /c/ requests)}
 //   POST /__mock/reset  same as {reset: true}
 //
 // WHERE §8.1 IS SILENT (chosen like card-maker/server/app.py, which was written from the same spec)
@@ -50,14 +61,20 @@
 //     → 403 {code: 'invalid'}. A missing/malformed X-Edit-Key on create → 400 {code: 'invalid'}.
 //     With publish: false, create / upload / commit answer 503 {code: 'server'}.
 //   • code_required / code_wrong → 403. Bad file name → 400 invalid; wrong magic bytes → 400 invalid.
-//     Uploading different bytes over a file the live card shows → 409 changed (ids are never reused).
+//     Errors carry `field` only for config validation (and 'date' for a wedding too long ago), as app.py.
+//   • An upload answers 200 {sha256, size} (hex SHA-256 of the bytes received). Different bytes over a file
+//     the live card shows → 409 changed (ids are never reused, so a live file never changes). og.jpg of a
+//     published card waits (not served, not in `stored`; the 4 newest are kept) until a commit names its
+//     sha256 in `files`; before the first commit og.jpg is stored at once.
+//   • A disabled or expired card: GET / uploads / commit / key change → 410 gone (after the key check); DELETE → 204.
 //   • Commit checks, in order: JSON ≤ 400 KB (413), validateConfig (400 invalid + field), state is an
-//     object ≤ 300 KB (413), baseRev a whole number ≥ 0 if given and og a boolean if given (400),
-//     wedding date + 120 days already past (400 invalid, field 'date'), consent on the first commit
-//     (400), baseRev === rev unless force — a missing baseRev is fine only before the first commit
-//     (409 changed), referenced files stored (409 missing). "og.jpg when the client says so": the
-//     optional body field og: true makes og.jpg a referenced file, og: false deletes a stored og.jpg,
-//     no og keeps it. Other stored files the new config does not use are deleted.
+//     object ≤ 300 KB (413), baseRev a whole number ≥ 0 if given, og a boolean if given and files
+//     {upload name: 64 lower-case hex} (≤ 250) if given (400), wedding date + 120 days already past
+//     (400 invalid, field 'date'), consent on the first commit (400), baseRev === rev unless force —
+//     a missing baseRev is fine only before the first commit (409 changed), referenced files stored,
+//     with the bytes `files` names (409 missing). "og.jpg when the client says so": og: true makes og.jpg
+//     a referenced file (a waiting og.jpg named in `files` becomes the card's), og: false deletes a stored
+//     og.jpg, no og keeps it. Other stored files the new config does not use, and waiting og.jpg, are deleted.
 //   • Slug: non-empty ascii parts of both names (≤ 20 each) joined with '-', + '-' + 8 chars; 'card-…'
 //     when neither name has ascii letters. Times are ISO 8601 UTC without milliseconds; expiresAt =
 //     wedding day 00:00 UTC + 120 days (an unpublished card: created + 48 h); updatedAt null until
@@ -88,6 +105,29 @@ const TYPES = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8'
 const CARD_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
   "font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; " +
   "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+// the files of a published card the builder loads from its own address (the real server's SITE_ASSET_PATH):
+// with a separate card address only these are served on the builder's address; everything else is redirected
+const SITE_ASSET_RE = new RegExp('^/c/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/' +
+  '(?:template\\.css|photos/p[0-9]{1,4}-(?:800|1600)\\.jpg|music/m[0-9]{1,4}\\.(?:mp3|m4a|aac))$');
+// the real server's policy for everything that is not a page (API answers, robots.txt)
+const OTHER_CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const COMMIT_FILES_MAX = 250;
+const WAITING_OG_KEEP = 4;
+// sentences of card-maker/server/app.py where the builder may show them as they are (400 invalid without a field)
+const MSG = {
+  badKey: 'The private key of this card is missing or broken. Please reload the page and try again.',
+  json: 'The card details could not be read. Please try again.',
+  fileName: 'This file name is not allowed.',
+  notJpeg: 'This file is not a JPEG photo.',
+  notSong: 'This song file does not match its type (MP3, M4A or AAC).',
+  newKey: 'The new private key is not valid. Please try again.',
+  expiredDate: 'This wedding date is too long ago — the card would already have expired. Please check the date.',
+};
+const PAGE_404 = '<!DOCTYPE html><meta charset="UTF-8"><title>This invitation could not be found.</title>' +
+  '<h1>This invitation could not be found.</h1><p>Please check the link you were sent.</p>';
+const PAGE_410 = '<!DOCTYPE html><meta charset="UTF-8"><title>This invitation is no longer available.</title>' +
+  '<h1>This invitation is no longer available.</h1>';
 
 const ERRORS = {
   invalid: [400, 'Something on the card is not right.'],
@@ -132,7 +172,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /* ------------------------------------------------------------------ settings and rules */
 
 function freshSettings() {
-  return { mode: 'server', publish: true, needsCode: false, publishCode: 'letmein', slowMs: 0, failNext: [], dropResponseNext: [] };
+  return { mode: 'server', publish: true, needsCode: false, publishCode: 'letmein', slowMs: 0, failNext: [], dropResponseNext: [], cardBase: null };
+}
+
+// 'http://host[:port]' (lower-cased) or null
+function cardBaseOf(v) {
+  return typeof v === 'string' && /^http:\/\/[A-Za-z0-9.-]{1,100}(:[0-9]{1,5})?$/.test(v) ? v.toLowerCase() : null;
 }
 
 function globRe(glob) {
@@ -180,7 +225,15 @@ function applySettings(m, v) {
   if (typeof v.slowMs === 'number' && v.slowMs >= 0) s.slowMs = Math.min(60000, v.slowMs);
   if ('failNext' in v) s.failNext = toRules(v.failNext, true);
   if ('dropResponseNext' in v) s.dropResponseNext = toRules(v.dropResponseNext, false);
+  if ('cardBase' in v) s.cardBase = cardBaseOf(v.cardBase);
   if (typeof v.removeCard === 'string') m.cards.delete(v.removeCard);
+  if (typeof v.disableCard === 'string' && m.cards.has(v.disableCard)) m.cards.get(v.disableCard).disabled = true;
+  if (typeof v.expireCard === 'string' && m.cards.has(v.expireCard)) {
+    const card = m.cards.get(v.expireCard);
+    card.expired = true;                                   // as after `python app.py cleanup`: files gone, row kept
+    card.files.clear();
+    card.ogWaiting.clear();
+  }
   if (isObj(v.forgetFile) && m.cards.has(v.forgetFile.slug)) m.cards.get(v.forgetFile.slug).files.delete(v.forgetFile.name);
   if (v.clearLog === true) m.log = [];
 }
@@ -194,9 +247,10 @@ function snapshot(m) {
   return {
     settings: publicSettings(m.settings),
     cards: [...m.cards.values()].map((c) => ({
-      slug: c.slug, committed: c.committed, rev: c.rev, updatedAt: c.updatedAt, expiresAt: c.expiresAt, created: c.created,
-      first: c.first, second: c.second, keyHash: c.keyHash.slice(0, 12),
+      slug: c.slug, committed: c.committed, disabled: !!c.disabled, expired: !!c.expired, rev: c.rev, updatedAt: c.updatedAt,
+      expiresAt: c.expiresAt, created: c.created, first: c.first, second: c.second, keyHash: c.keyHash.slice(0, 12),
       files: Object.fromEntries([...c.files].map(([n, f]) => [n, { size: f.buf.length, type: f.type, sha256: f.sha }])),
+      waitingOg: [...c.ogWaiting.keys()],
       config: c.config, state: c.state,
     })),
     log: m.log,
@@ -291,6 +345,7 @@ function sameOriginWrite(req) {
 function cardBytes(card) {
   let n = 0;
   for (const f of card.files.values()) n += f.buf.length;
+  for (const f of card.ogWaiting.values()) n += f.buf.length;
   return n;
 }
 
@@ -335,13 +390,13 @@ async function createCard(m, req, base) {
   const body = await readJson(req, LIMIT.json);
   if (body.tooLarge) return errorBody('too_large');
   const key = req.headers['x-edit-key'];
-  if (typeof key !== 'string' || !KEY_RE.test(key)) return errorBody('invalid', { field: 'X-Edit-Key' });
+  if (typeof key !== 'string' || !KEY_RE.test(key)) return errorBody('invalid', { error: MSG.badKey });
   if (m.settings.needsCode) {
     const code = String(req.headers['x-publish-code'] || '').trim();
     if (!code) return errorBody('code_required');
     if (code !== m.settings.publishCode) return errorBody('code_wrong');
   }
-  if (body.bad || !isObj(body.value)) return errorBody('invalid');
+  if (body.bad || !isObj(body.value)) return errorBody('invalid', { error: MSG.json });
   const hash = sha256(key);
   for (const card of m.cards.values()) if (card.keyHash === hash) return { status: 200, json: cardLinks(card, base) };
   const first = typeof body.value.first === 'string' ? body.value.first.slice(0, 200) : '';
@@ -349,7 +404,8 @@ async function createCard(m, req, base) {
   const created = Date.now();
   const card = {
     slug: makeSlug(m, first, second), keyHash: hash, created: isoTime(created), updatedAt: null, committed: false,
-    rev: 0, files: new Map(), config: null, state: null, expiresAt: isoTime(created + UNCOMMITTED_TTL_MS), first, second,
+    rev: 0, files: new Map(), ogWaiting: new Map(), config: null, state: null, expiresAt: isoTime(created + UNCOMMITTED_TTL_MS),
+    first, second,
   };
   m.cards.set(card.slug, card);
   return { status: 201, json: cardLinks(card, base) };
@@ -365,27 +421,43 @@ function cardInfo(card, base) {
 async function commitCard(m, card, req, base) {
   const body = await readJson(req, LIMIT.json);
   if (body.tooLarge) return errorBody('too_large');
-  if (body.bad || !isObj(body.value)) return errorBody('invalid');
-  const { config, state, baseRev, consent, force, og } = body.value;
+  if (body.bad || !isObj(body.value)) return errorBody('invalid', { error: MSG.json });
+  const { config, state, baseRev, consent, force, og, files } = body.value;
   const check = core.validateConfig(config, { registry: m.registry, mode: 'site' });
   if (!check.ok) return { status: 400, json: { error: check.errors[0].message, code: 'invalid', field: check.errors[0].field } };
   const cfg = check.config;
   const tpl = (m.registry.templates || []).find((t) => t.id === cfg.template);
   cfg.petals = tpl && Array.isArray(tpl.petals) ? tpl.petals : [];          // the server's registry, never the client's
-  if (!isObj(state)) return errorBody('invalid', { field: 'state' });
+  if (!isObj(state)) return errorBody('invalid', { error: MSG.json });
   if (Buffer.byteLength(JSON.stringify(state), 'utf8') > LIMIT.state) return errorBody('too_large');
-  if (baseRev !== undefined && baseRev !== null && !(Number.isInteger(baseRev) && baseRev >= 0)) return errorBody('invalid', { field: 'baseRev' });
-  if (og !== undefined && og !== null && typeof og !== 'boolean') return errorBody('invalid', { field: 'og' });
+  if (baseRev !== undefined && baseRev !== null && !(Number.isInteger(baseRev) && baseRev >= 0)) return errorBody('invalid', { error: MSG.json });
+  if (og !== undefined && og !== null && typeof og !== 'boolean') return errorBody('invalid', { error: MSG.json });
+  // files: {name: sha256} of what this phone uploaded for this version — those bytes must be the stored ones
+  const named = files === undefined || files === null ? {} : files;
+  if (!isObj(named) || Object.keys(named).length > COMMIT_FILES_MAX ||
+      !Object.entries(named).every(([k, v]) => fileRule(k) && typeof v === 'string' && SHA256_RE.test(v))) {
+    return errorBody('invalid', { error: MSG.json });
+  }
   const expires = expiryOf(cfg.date);
-  if (expires <= Date.now()) return errorBody('invalid', { field: 'date', error: 'This wedding date is too long ago — the card would already have expired.' });
+  if (expires <= Date.now()) return errorBody('invalid', { field: 'date', error: MSG.expiredDate });
   if (!card.committed && consent !== true) return errorBody('consent');
   const noBase = baseRev === undefined || baseRev === null;
   if (force !== true && ((noBase && card.committed) || (!noBase && baseRev !== card.rev))) {
     return errorBody('changed', { rev: card.rev, updatedAt: card.updatedAt });
   }
   const refs = referencedFiles(cfg, og);
-  const missing = refs.filter((n) => !card.files.has(n));
+  const missing = [];
+  let ogWaiting = null;                                    // a waiting og.jpg that goes live now
+  for (const n of refs) {
+    const want = Object.hasOwn(named, n) ? named[n] : undefined;
+    const have = card.files.get(n);
+    if (n === 'og.jpg' && want !== undefined) {
+      if (card.ogWaiting.has(want)) ogWaiting = card.ogWaiting.get(want);
+      else if (!have || have.sha !== want) missing.push(n);
+    } else if (!have || (want !== undefined && have.sha !== want)) missing.push(n);
+  }
   if (missing.length) return errorBody('missing', { missing });
+  if (ogWaiting) card.files.set('og.jpg', ogWaiting);
   card.config = cfg;
   card.state = JSON.parse(JSON.stringify(state));
   card.rev += 1;
@@ -396,9 +468,14 @@ async function commitCard(m, card, req, base) {
   for (const name of [...card.files.keys()]) {
     if (!keep.has(name) && !(name === 'og.jpg' && og !== false)) card.files.delete(name);
   }
+  card.ogWaiting.clear();
   return { status: 200, json: { ...cardLinks(card, base), rev: card.rev, updatedAt: card.updatedAt, expiresAt: card.expiresAt } };
 }
 
+/**
+ * PUT /api/cards/<slug>/files/<name> → 200 {sha256, size}. A live file never changes (other bytes → 409 changed);
+ * og.jpg of a published card waits until a commit names its sha256.
+ */
 async function putFile(card, req, rawName) {
   let name;
   try {
@@ -409,42 +486,49 @@ async function putFile(card, req, rawName) {
   const rule = fileRule(name);
   if (!rule) {
     await drain(req);
-    return errorBody('invalid', { field: 'name' });
+    return errorBody('invalid', { error: MSG.fileName });
   }
   const declared = Number(req.headers['content-length']);
+  const waits = name === 'og.jpg' && card.committed;
   const prev = card.files.get(name);
-  const tooMany = !prev && card.files.size >= LIMIT.files;
-  const tooBig = Number.isFinite(declared) && (declared > rule.max || cardBytes(card) - (prev ? prev.buf.length : 0) + declared > LIMIT.card);
+  const replaced = !waits && prev ? prev.buf.length : 0;
+  const tooMany = !waits && !prev && card.files.size >= LIMIT.files;
+  const tooBig = Number.isFinite(declared) && (declared > rule.max || cardBytes(card) - replaced + declared > LIMIT.card);
   if (tooMany || tooBig) {
     await drain(req);
     return errorBody('too_large');
   }
   const body = await readBody(req, rule.max);
   if (body.tooLarge) return errorBody('too_large');
-  if (body.error || !body.buf.length || !rule.ok(body.buf)) return errorBody('invalid', { field: 'file' });
+  if (body.error || !body.buf.length || !rule.ok(body.buf)) return errorBody('invalid', { error: rule.type === 'image/jpeg' ? MSG.notJpeg : MSG.notSong });
   const sha = sha256(body.buf);
+  const file = { buf: body.buf, type: rule.type, sha };
   // ids are never reused: different bytes for a file the live card shows mean another phone used the same id
   if (card.committed && prev && name !== 'og.jpg' && referencedFiles(card.config).includes(name) && prev.sha !== sha) {
     return errorBody('changed', { rev: card.rev, updatedAt: card.updatedAt });
   }
-  card.files.set(name, { buf: body.buf, type: rule.type, sha });
-  return { status: 204 };
+  if (!waits) card.files.set(name, file);
+  else if (!(prev && prev.sha === sha)) {                  // the live picture already: nothing waits
+    card.ogWaiting.delete(sha);
+    card.ogWaiting.set(sha, file);                         // newest last
+    while (card.ogWaiting.size > WAITING_OG_KEEP) card.ogWaiting.delete(card.ogWaiting.keys().next().value);
+  }
+  return { status: 200, json: { sha256: sha, size: body.buf.length } };
 }
 
 async function rotate(m, card, req) {
   const body = await readJson(req, LIMIT.json);
   const newKey = body.value && body.value.newKey;
-  if (typeof newKey !== 'string' || !KEY_RE.test(newKey)) return errorBody('invalid', { field: 'newKey' });
+  if (typeof newKey !== 'string' || !KEY_RE.test(newKey)) return errorBody('invalid', { error: MSG.newKey });
   const hash = sha256(newKey);
-  for (const other of m.cards.values()) if (other !== card && other.keyHash === hash) return errorBody('invalid', { field: 'newKey' });
+  for (const other of m.cards.values()) if (other !== card && other.keyHash === hash) return errorBody('invalid', { error: MSG.newKey });
   card.keyHash = hash;
   return { status: 204 };
 }
 
-async function api(m, req, url, port) {
-  const p = url.pathname;
+async function api(m, req, p, port) {
   const method = req.method;
-  const base = hostBase(req, port);
+  const base = m.settings.cardBase || hostBase(req, port);
   if (MUTATING.has(method) && !sameOriginWrite(req)) {
     await drain(req);
     return errorBody('forbidden', { code: 'invalid' });
@@ -465,6 +549,10 @@ async function api(m, req, url, port) {
   if (!card) {
     await drain(req);
     return errorBody('not_found');                                // unknown slug and wrong key look the same
+  }
+  if ((card.disabled || card.expired) && !(!r[2] && method === 'DELETE')) {   // switched off or expired: only removing it works
+    await drain(req);
+    return errorBody('gone');
   }
   if (r[2] === '/key' && method === 'POST') return rotate(m, card, req);
   if (r[3] && method === 'PUT') return putFile(card, req, r[3]);
@@ -506,26 +594,38 @@ function siteFile(m, card, file) {
   return { body: stored.buf, type: stored.type, cache: file === 'og.jpg' ? 'no-cache' : 'public, max-age=86400', media: true };
 }
 
-function siteAnswer(m, req, url) {
-  const p = url.pathname;
-  if (req.method !== 'GET' && req.method !== 'HEAD') return { status: 405, text: 'not allowed' };
+const HTML = { 'Content-Type': 'text/html; charset=utf-8' };
+
+/**
+ * A request under /c/ (`p` = the path as sent, `search` = '?…' or ''): {status, body|text, headers, range?, etag?}.
+ * 404 and 410 are the server's pages; every answer gets the card headers in handle().
+ */
+function siteAnswer(m, req, p, search) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return { status: 405, text: '<!DOCTYPE html><title>Something went wrong</title><h1>Something went wrong</h1>', headers: HTML };
   let r = /^\/c\/([^/]+)$/.exec(p);
-  if (r) return { status: 308, headers: { Location: '/c/' + r[1] + '/' + url.search } };
+  if (r && SLUG_RE.test(r[1])) return { status: 308, headers: { Location: '/c/' + r[1] + '/' + search } };
   r = /^\/c\/([^/]+)\/(.*)$/.exec(p);
   const card = r && SLUG_RE.test(r[1]) ? m.cards.get(r[1]) : null;
-  if (!card || !card.committed) return { status: 404, text: 'not found' };
+  if (!card || !card.committed) return { status: 404, text: PAGE_404, headers: HTML };
+  if (card.disabled || card.expired) return { status: 410, text: PAGE_410, headers: HTML };
   let file;
   try {
     file = decodeURIComponent(r[2]) || 'index.html';
   } catch (e) {
-    return { status: 404, text: 'not found' };
+    return { status: 404, text: PAGE_404, headers: HTML };
   }
   const f = siteFile(m, card, file);
-  if (!f) return { status: 404, text: 'not found' };
-  const headers = { 'Content-Type': f.type, 'Cache-Control': f.cache, 'X-Robots-Tag': 'noindex, nofollow, noarchive, noimageindex' };
+  if (!f) return { status: 404, text: PAGE_404, headers: HTML };
+  const headers = { 'Content-Type': f.type, 'Cache-Control': f.cache };
   if (f.media) headers['Cross-Origin-Resource-Policy'] = 'same-origin';
-  if (/\.html$/.test(file)) headers['Content-Security-Policy'] = CARD_CSP;
-  return { status: 200, body: f.body, headers, range: !!f.media };
+  return { status: 200, body: f.body, headers, range: !!f.media, etag: true };
+}
+
+// what the real server adds to every answer under /c/ (§8.6, §8.9)
+function withCardHeaders(out) {
+  const headers = { ...(out.headers || {}), 'X-Robots-Tag': 'noindex, nofollow, noarchive, noimageindex', 'Content-Security-Policy': CARD_CSP };
+  if (!headers['Cache-Control'] || out.status >= 400 || (out.status >= 300 && out.status < 304)) headers['Cache-Control'] = 'no-cache';
+  return { ...out, headers };
 }
 
 /* ------------------------------------------------------------------ responding */
@@ -534,7 +634,7 @@ const COMMON = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict
 
 function sendOut(req, res, out, api) {
   const headers = { ...COMMON, ...(out.headers || {}) };
-  if (api) Object.assign(headers, { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' });
+  if (api) Object.assign(headers, { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow', 'Content-Security-Policy': OTHER_CSP });
   let body = null;
   if (out.json !== undefined) {
     body = Buffer.from(JSON.stringify(out.json));
@@ -545,6 +645,15 @@ function sendOut(req, res, out, api) {
     headers['Content-Type'] = headers['Content-Type'] || 'text/plain; charset=utf-8';
   }
   let status = out.status;
+  if (body && out.etag && status === 200) {
+    const tag = '"' + sha256(body).slice(0, 32) + '"';
+    headers.ETag = tag;
+    if (req.headers['if-none-match'] === tag) {
+      delete headers['Content-Type'];
+      res.writeHead(304, headers);
+      return res.end();
+    }
+  }
   if (body && out.range) {
     headers['Accept-Ranges'] = 'bytes';
     const rg = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
@@ -588,6 +697,19 @@ async function control(m, req, res, p) {
   return sendOut(req, res, { status: 404, json: { error: 'unknown mock control', code: 'not_found' } }, true);
 }
 
+/**
+ * With a separate card address (knob cardBase), like the real server's CARD_BASE_URL:
+ * {redirect: url} for a card page asked on another host, {notFound: true} for anything but /c/… asked on
+ * the card host, null when the request is answered as usual.
+ */
+function splitRoute(m, req, p, search) {
+  const base = m.settings.cardBase;
+  if (!base || m.settings.mode !== 'server') return null;
+  const onCardHost = String(req.headers.host || '').toLowerCase() === new URL(base).host;
+  if (p === '/c' || p.startsWith('/c/')) return !onCardHost && !SITE_ASSET_RE.test(p) ? { redirect: base + p + search } : null;
+  return onCardHost && p !== '/robots.txt' ? { notFound: true } : null;
+}
+
 async function handle(m, serveStatic, port, req, res) {
   let url;
   try {
@@ -596,13 +718,30 @@ async function handle(m, serveStatic, port, req, res) {
     res.writeHead(400);
     return res.end();
   }
-  const p = url.pathname;
+  // the path as sent, like the real server's PATH_INFO: no dot-segment folding, so a "%2e%2e" in a file name
+  // reaches the name check (400) instead of turning into another path
+  const raw = String(req.url).split(/[?#]/)[0];
+  const p = raw.startsWith('/') ? raw : url.pathname;
   if (p.startsWith('/__mock/')) return control(m, req, res, p);
   const isApi = p === '/api' || p.startsWith('/api/');
-  if (!isApi && p !== '/c' && !p.startsWith('/c/')) return serveStatic(req, res);
+  const isCard = p === '/c' || p.startsWith('/c/');
+  const split = splitRoute(m, req, p, url.search);
+  if (p === '/robots.txt' && m.settings.mode === 'server' && (req.method === 'GET' || req.method === 'HEAD')) {
+    return sendOut(req, res, { status: 200, text: 'User-agent: *\nDisallow:\n', headers: { 'Cache-Control': 'no-cache', 'Content-Security-Policy': OTHER_CSP } }, false);
+  }
+  if (!isApi && !isCard) {
+    if (!split) return serveStatic(req, res);
+    await drain(req);
+    return sendOut(req, res, { status: 404, text: 'not found' }, false);
+  }
   await loadCore();
-  const entry = { method: req.method, path: p, status: null, t: Date.now() };
+  const entry = { method: req.method, path: p, host: String(req.headers.host || ''), status: null, t: Date.now() };
   remember(m, entry);
+  if (split && split.notFound) {
+    await drain(req);
+    entry.status = 404;
+    return sendOut(req, res, errorBody('not_found'), true);
+  }
   const s = m.settings;
   if (s.mode === 'down') {
     entry.status = 0;
@@ -615,8 +754,13 @@ async function handle(m, serveStatic, port, req, res) {
     return sendOut(req, res, { status: 404, text: '<!DOCTYPE html><title>Not Found</title><h1>404</h1>', headers: { 'Content-Type': 'text/html; charset=utf-8' } }, false);
   }
   if (s.slowMs > 0) await sleep(s.slowMs);
+  if (split && split.redirect) {
+    await drain(req);
+    entry.status = 308;
+    return sendOut(req, res, withCardHeaders({ status: 308, headers: { Location: split.redirect } }), false);
+  }
   if (!isApi) {
-    const out = siteAnswer(m, req, url);
+    const out = withCardHeaders(siteAnswer(m, req, p, url.search));
     entry.status = out.status;
     return sendOut(req, res, out, false);
   }
@@ -636,7 +780,7 @@ async function handle(m, serveStatic, port, req, res) {
     return sendOut(req, res, { status: fail.status, json, headers }, true);
   }
   const drop = takeRule(s.dropResponseNext, req.method, p);
-  const out = await api(m, req, url, port);
+  const out = await api(m, req, p, port);
   entry.status = out.status;
   if (drop) {
     entry.dropped = true;

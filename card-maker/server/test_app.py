@@ -11,6 +11,7 @@ builder/site.js) under Node when `node` is installed; they are skipped otherwise
 """
 import base64
 import copy
+import hashlib
 import io
 import json
 import logging
@@ -75,6 +76,10 @@ class Clock:
 
 def new_key():
     return base64.urlsafe_b64encode(os.urandom(32)).rstrip(b'=').decode('ascii')
+
+
+def sha256_hex(data):
+    return hashlib.sha256(data).hexdigest()
 
 
 def site_config(photo_ids=('p4', 'p5', 'p6'), music='music/m9.mp3', when=None, **over):
@@ -150,14 +155,25 @@ class Api:
     def delete(self, slug, key, **kw):
         return self.req('DELETE', '/api/cards/' + slug, key=key, **kw)
 
+    def upload(self, slug, key, name, data, **kw):
+        """PUT one file; asserts the 200 {sha256, size} answer and returns the sha256."""
+        r = self.put_file(slug, key, name, data, **kw)
+        assert r.status_code == 200, (name, r.status_code, r.get_json())
+        assert r.get_json() == {'sha256': sha256_hex(data), 'size': len(data)}, name
+        return r.get_json()['sha256']
+
     def upload_all(self, slug, key, config, og=True):
+        """Uploads every file `config` references (and og.jpg); returns {name: sha256} for the commit."""
+        files = {}
         for pid in config['photos']:
             for size in ('800', '1600'):
-                assert self.put_file(slug, key, 'photos/%s-%s.jpg' % (pid, size), JPEG).status_code == 204
+                name = 'photos/%s-%s.jpg' % (pid, size)
+                files[name] = self.upload(slug, key, name, JPEG)
         if config['music']:
-            assert self.put_file(slug, key, config['music'], MP3).status_code == 204
+            files[config['music']] = self.upload(slug, key, config['music'], MP3)
         if og:
-            assert self.put_file(slug, key, 'og.jpg', JPEG).status_code == 204
+            files['og.jpg'] = self.upload(slug, key, 'og.jpg', JPEG)
+        return files
 
     def publish(self, key=None, config=None, og=True, state=None):
         key = key or new_key()
@@ -165,9 +181,9 @@ class Api:
         r = self.create(key)
         assert r.status_code in (200, 201), r.get_json()
         slug = r.get_json()['slug']
-        self.upload_all(slug, key, config, og=og)
+        files = self.upload_all(slug, key, config, og=og)
         r = self.commit(slug, key, {'config': config, 'state': state or {'app': 'wedding-card-maker', 'n': 1},
-                                    'baseRev': 0, 'consent': True, 'og': og})
+                                    'baseRev': 0, 'consent': True, 'og': og, 'files': files})
         assert r.status_code == 200, r.get_json()
         return slug, key
 
@@ -649,7 +665,7 @@ def test_file_uploads_accepted_and_refused(api):
     ok = [('photos/p4-800.jpg', JPEG), ('photos/p4-1600.jpg', JPEG), ('photos/p0012-800.jpg', JPEG), ('og.jpg', JPEG),
           ('music/m9.mp3', MP3), ('music/m10.mp3', ID3_MP3), ('music/m11.aac', AAC), ('music/m12.m4a', M4A)]
     for name, data in ok:
-        assert api.put_file(slug, key, name, data).status_code == 204, name
+        api.upload(slug, key, name, data)                    # 200 {sha256, size}
     wrong_type = [('photos/p5-800.jpg', PNG), ('og.jpg', MP3), ('music/m13.mp3', OGG), ('music/m13.mp3', WAV),
                   ('music/m13.m4a', MP3), ('music/m13.aac', MP3), ('music/m13.mp3', M4A), ('music/m13.mp3', b'ID')]
     for name, data in wrong_type:
@@ -664,8 +680,8 @@ def test_file_uploads_accepted_and_refused(api):
     stored = api.get(slug, key).get_json()['stored']
     assert stored == sorted(['photos/p4-800.jpg', 'photos/p4-1600.jpg', 'photos/p0012-800.jpg', 'og.jpg', 'music/m9.mp3',
                              'music/m10.mp3', 'music/m11.aac', 'music/m12.m4a'])
-    # overwriting is idempotent
-    assert api.put_file(slug, key, 'og.jpg', JPEG + b'x').status_code == 204
+    # overwriting is idempotent (before the first commit og.jpg is stored at once, like the other files)
+    api.upload(slug, key, 'og.jpg', JPEG + b'x')
     assert api.get(slug, key).get_json()['stored'].count('og.jpg') == 1
     with open(os.path.join(api.store.media_dir(slug), 'og.jpg'), 'rb') as f:
         assert f.read() == JPEG + b'x'
@@ -704,7 +720,7 @@ def test_size_caps_checked_from_content_length_before_reading(api):
         status, body = _put_declared(api.app, slug, key, name, cap + 1)
         assert status == 413 and body['code'] == 'too_large', name
     # exactly at the cap is fine
-    assert api.put_file(slug, key, 'og.jpg', JPEG + bytes(300 * 1024 - len(JPEG))).status_code == 204
+    api.upload(slug, key, 'og.jpg', JPEG + bytes(300 * 1024 - len(JPEG)))
     r = api.put_file(slug, key, 'og.jpg', JPEG + bytes(300 * 1024 - len(JPEG) + 1))
     assert r.status_code == 413
     # no Content-Length (chunked) → 411
@@ -723,20 +739,20 @@ def test_card_and_service_quotas(make):
     a = Api(make(MAX_CARD_MB=0.01))                               # 10 KB per card
     key = new_key()
     slug = a.create(key).get_json()['slug']
-    assert a.put_file(slug, key, 'photos/p1-800.jpg', JPEG + bytes(6000)).status_code == 204
+    a.upload(slug, key, 'photos/p1-800.jpg', JPEG + bytes(6000))
     status, body = _put_declared(a.app, slug, key, 'photos/p2-800.jpg', 6000)      # refused before reading
     assert status == 413 and body['code'] == 'too_large'
     # overwriting counts the replaced file out
-    assert a.put_file(slug, key, 'photos/p1-800.jpg', JPEG + bytes(9000)).status_code == 204
+    a.upload(slug, key, 'photos/p1-800.jpg', JPEG + bytes(9000))
     b = Api(make(data='b', MAX_DATA_MB=0.01))                    # 10 KB for the whole service
     k1, k2 = new_key(), new_key()
     s1 = b.create(k1).get_json()['slug']
-    assert b.put_file(s1, k1, 'photos/p1-800.jpg', JPEG + bytes(8000)).status_code == 204
+    b.upload(s1, k1, 'photos/p1-800.jpg', JPEG + bytes(8000))
     s2 = b.create(k2).get_json()['slug']
     r = b.put_file(s2, k2, 'photos/p1-800.jpg', JPEG + bytes(4000))
     assert r.status_code == 507 and r.get_json()['code'] == 'full'
     assert b.put_file(s1, k1, 'photos/p1-1600.jpg', JPEG + bytes(4000)).status_code == 507
-    assert b.put_file(s1, k1, 'photos/p1-800.jpg', JPEG + bytes(9000)).status_code == 204      # replaces itself
+    b.upload(s1, k1, 'photos/p1-800.jpg', JPEG + bytes(9000))                             # replaces itself
     c = Api(make(data='c', MAX_CARDS=2))
     assert c.create(new_key()).status_code == 201 and c.create(new_key()).status_code == 201
     r = c.create(new_key())
@@ -750,23 +766,126 @@ def test_live_photos_cannot_be_replaced_by_another_phone(make):
     stale = Api(a.app, ip='198.51.100.9')
     slug, key = a.publish(config=site_config(photo_ids=('p4',), when=clock()))
     other = JPEG + b'another photo'
-    assert stale.put_file(slug, key, 'photos/p4-800.jpg', JPEG).status_code == 204        # same bytes: a safe retry
+    stale.upload(slug, key, 'photos/p4-800.jpg', JPEG)                                    # same bytes: a safe retry
     r = stale.put_file(slug, key, 'photos/p4-800.jpg', other)
     assert r.status_code == 409 and r.get_json()['code'] == 'changed' and r.get_json()['rev'] == 1
     r = stale.put_file(slug, key, 'music/m9.mp3', ID3_MP3)
     assert r.status_code == 409
+    # no header lets an upload change a live file (an earlier version had "X-WCM-Force: 1" for that)
+    for value in ('1', 'true', '0', ''):
+        r = stale.put_file(slug, key, 'photos/p4-800.jpg', other, headers={'X-WCM-Force': value})
+        assert r.status_code == 409 and r.get_json()['code'] == 'changed', value
     assert a.client.get('/c/' + slug + '/photos/p4-800.jpg').get_data() == JPEG
     assert a.client.get('/c/' + slug + '/music/m9.mp3').get_data() == MP3
-    # files the live card does not use, and og.jpg, can be replaced
-    assert stale.put_file(slug, key, 'photos/p5-800.jpg', JPEG).status_code == 204
-    assert stale.put_file(slug, key, 'photos/p5-800.jpg', other).status_code == 204
-    assert stale.put_file(slug, key, 'og.jpg', other).status_code == 204
-    assert a.client.get('/c/' + slug + '/og.jpg').get_data() == other
+    # files the live card does not use can be replaced; a new og.jpg waits for its commit
+    stale.upload(slug, key, 'photos/p5-800.jpg', JPEG)
+    stale.upload(slug, key, 'photos/p5-800.jpg', other)
+    stale.upload(slug, key, 'og.jpg', other)
+    assert a.client.get('/c/' + slug + '/og.jpg').get_data() == JPEG
     # once a commit stops using p4, its id is free again on the server
     cfg = site_config(photo_ids=('p5',), when=clock())
-    stale.put_file(slug, key, 'photos/p5-1600.jpg', JPEG)
+    stale.upload(slug, key, 'photos/p5-1600.jpg', JPEG)
     assert a.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 1}).status_code == 200
-    assert stale.put_file(slug, key, 'photos/p4-800.jpg', other).status_code == 204
+    stale.upload(slug, key, 'photos/p4-800.jpg', other)
+
+
+def _waiting(api, slug):
+    """The og.jpg uploads of a card that wait for their commit (media/pending/)."""
+    try:
+        return sorted(os.listdir(api.store.pending_dir(slug)))
+    except FileNotFoundError:
+        return []
+
+
+def test_og_jpg_waits_for_the_commit_that_names_it(make):
+    """The link-preview picture of a published card only changes together with the version it belongs to:
+    another phone's upload (a save that then fails, a "Replace it with mine" that is interrupted) never
+    shows on the live card."""
+    clock = Clock()
+    a = Api(make(clock=clock))
+    other = Api(a.app, ip='198.51.100.9')
+    cfg = site_config(photo_ids=('p4',), when=clock())
+    slug, key = a.publish(config=cfg)                              # og.jpg = JPEG, live
+    page = lambda: a.client.get('/c/' + slug + '/').get_data(as_text=True)
+    og_url = 'http://localhost/c/' + slug + '/og.jpg'
+    blue, red, green = JPEG + b'blue', JPEG + b'red', JPEG + b'green'
+    sha_blue = other.upload(slug, key, 'og.jpg', blue)
+    assert a.client.get('/c/' + slug + '/og.jpg').get_data() == JPEG and og_url in page()
+    assert other.get(slug, key).get_json()['stored'].count('og.jpg') == 1
+    assert _waiting(a, slug) == ['og-' + sha_blue + '.jpg']
+    # the same bytes as the live picture: nothing waits
+    other.upload(slug, key, 'og.jpg', JPEG)
+    assert _waiting(a, slug) == ['og-' + sha_blue + '.jpg']
+    # a commit that fails (stale baseRev) changes nothing
+    r = other.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 0, 'og': True, 'files': {'og.jpg': sha_blue}})
+    assert r.status_code == 409 and r.get_json()['code'] == 'changed'
+    assert a.client.get('/c/' + slug + '/og.jpg').get_data() == JPEG
+    # a commit without the hash keeps the live picture and forgets what waited
+    r = a.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 1, 'og': True})
+    assert r.status_code == 200 and a.client.get('/c/' + slug + '/og.jpg').get_data() == JPEG and _waiting(a, slug) == []
+    # two phones' pictures wait; the commit that names one makes it live and drops the other
+    sha_red = a.upload(slug, key, 'og.jpg', red)
+    sha_green = other.upload(slug, key, 'og.jpg', green)
+    assert len(_waiting(a, slug)) == 2
+    r = a.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 2, 'og': True, 'files': {'og.jpg': sha_red}})
+    assert r.status_code == 200 and a.client.get('/c/' + slug + '/og.jpg').get_data() == red and _waiting(a, slug) == []
+    # the other phone's picture is gone: its commit asks for it again
+    r = other.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 3, 'og': True, 'files': {'og.jpg': sha_green}})
+    assert r.status_code == 409 and r.get_json() == {'error': server.MSG['missing'], 'code': 'missing', 'missing': ['og.jpg']}
+    # naming the live picture's hash is fine (nothing to upload)
+    r = a.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 3, 'og': True, 'files': {'og.jpg': sha_red}})
+    assert r.status_code == 200 and a.client.get('/c/' + slug + '/og.jpg').get_data() == red
+    # at most PENDING_OG_KEEP pictures wait per card (the newest)
+    shas = []
+    past = time.time() - 3600                      # distinct file times, all older than the next upload
+    for i in range(server.PENDING_OG_KEEP + 3):
+        shas.append(a.upload(slug, key, 'og.jpg', JPEG + b'try %d' % i))
+        os.utime(a.store.pending_og_path(slug, shas[-1]), (past + i, past + i))
+    assert _waiting(a, slug) == sorted('og-' + s + '.jpg' for s in shas[-server.PENDING_OG_KEEP:])
+    assert a.store.get_card(slug)['bytes'] == a.store.recompute_bytes(slug)
+    # og:false removes the picture and everything that waits
+    r = a.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 4, 'og': False})
+    assert r.status_code == 200 and a.client.get('/c/' + slug + '/og.jpg').status_code == 404 and _waiting(a, slug) == []
+    assert og_url not in page() and 'og.jpg' not in a.get(slug, key).get_json()['stored']
+
+
+def test_commit_checks_the_bytes_named_in_files(make):
+    """Photo ids are counted per phone: another phone may have stored its own picture under a name this
+    phone also uploaded (its save then failed). The commit names the hashes of what this phone sent, so
+    a file with other bytes is reported missing (and uploaded again) instead of going live."""
+    clock = Clock()
+    p = Api(make(clock=clock))
+    q = Api(p.app, ip='198.51.100.9')
+    slug, key = p.publish(config=site_config(photo_ids=('p4',), when=clock()))
+    cfg = site_config(photo_ids=('p4', 'p5'), when=clock())
+    mine = {'photos/p5-800.jpg': JPEG + b'P 800', 'photos/p5-1600.jpg': JPEG + b'P 1600'}
+    files = {n: p.upload(slug, key, n, b) for n, b in mine.items()}
+    for n in mine:                                                # Q's unfinished save overwrites them
+        q.upload(slug, key, n, JPEG + b'Q ' + n.encode())
+    r = p.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 1, 'og': True, 'files': files})
+    assert r.status_code == 409 and r.get_json()['missing'] == ['photos/p5-800.jpg', 'photos/p5-1600.jpg']
+    assert p.client.get('/c/' + slug + '/photos/p5-800.jpg').status_code == 404       # nothing went live
+    p.upload(slug, key, 'photos/p5-800.jpg', mine['photos/p5-800.jpg'])
+    r = p.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 1, 'og': True, 'files': files})
+    assert r.status_code == 409 and r.get_json()['missing'] == ['photos/p5-1600.jpg']
+    p.upload(slug, key, 'photos/p5-1600.jpg', mine['photos/p5-1600.jpg'])
+    r = p.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 1, 'og': True, 'files': files})
+    assert r.status_code == 200 and r.get_json()['rev'] == 2
+    for n, b in mine.items():
+        assert p.client.get('/c/' + slug + '/' + n).get_data() == b
+    # a named file that is not stored is missing; names the config does not use are ignored
+    files2 = dict(files, **{'photos/p6-800.jpg': '0' * 64, 'photos/p9-800.jpg': 'f' * 64})
+    cfg2 = site_config(photo_ids=('p4', 'p5', 'p6'), when=clock())
+    r = p.commit(slug, key, {'config': cfg2, 'state': {}, 'baseRev': 2, 'og': True, 'files': files2})
+    assert r.status_code == 409 and r.get_json()['missing'] == ['photos/p6-800.jpg', 'photos/p6-1600.jpg']
+    # `files` must be {upload name: 64 lower-case hex}
+    bad = [[], 'x', {'photos/p5-800.jpg': 'F' * 64}, {'photos/p5-800.jpg': 'a' * 63}, {'config.json': 'a' * 64},
+           {'photos/p5-800.jpg': None}, {'photos/p%d-800.jpg' % i: 'a' * 64 for i in range(server.COMMIT_FILES_MAX + 1)}]
+    for value in bad:
+        r = p.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 2, 'files': value})
+        assert r.status_code == 400 and r.get_json()['code'] == 'invalid', str(value)[:60]
+    r = p.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 2, 'files': None})
+    assert r.status_code == 200 and r.get_json()['rev'] == 3
 
 
 def test_files_per_card_limit(api, monkeypatch):
@@ -774,9 +893,9 @@ def test_files_per_card_limit(api, monkeypatch):
     key = new_key()
     slug = api.create(key).get_json()['slug']
     for name in ('photos/p1-800.jpg', 'photos/p1-1600.jpg', 'og.jpg'):
-        assert api.put_file(slug, key, name, JPEG).status_code == 204
+        api.upload(slug, key, name, JPEG)
     assert api.put_file(slug, key, 'photos/p2-800.jpg', JPEG).status_code == 413
-    assert api.put_file(slug, key, 'og.jpg', JPEG).status_code == 204          # an overwrite is not a new file
+    api.upload(slug, key, 'og.jpg', JPEG)                                       # an overwrite is not a new file
 
 
 # =====================================================================
@@ -802,7 +921,7 @@ def test_commit_flow_consent_missing_changed_force(make):
     assert r.get_json()['missing'] == ['photos/p4-800.jpg', 'photos/p4-1600.jpg', 'photos/p5-800.jpg', 'photos/p5-1600.jpg',
                                        'photos/p6-800.jpg', 'photos/p6-1600.jpg', 'music/m9.mp3', 'og.jpg']
     phone1.upload_all(slug, key, config)
-    assert phone1.put_file(slug, key, 'photos/p6-1600.jpg', JPEG).status_code == 204
+    phone1.upload(slug, key, 'photos/p6-1600.jpg', JPEG)
     r = phone1.commit(slug, key, body)
     assert r.status_code == 200
     out = r.get_json()
@@ -878,7 +997,7 @@ def test_commit_removes_files_the_config_no_longer_uses(api):
     slug = api.create(key).get_json()['slug']
     cfg = site_config(photo_ids=('p4', 'p5', 'p6'), when=clock())
     api.upload_all(slug, key, cfg)
-    assert api.put_file(slug, key, 'photos/p7-800.jpg', JPEG).status_code == 204         # never referenced
+    api.upload(slug, key, 'photos/p7-800.jpg', JPEG)                                    # never referenced
     r = api.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 0, 'consent': True})   # og flag absent: og.jpg kept
     assert r.status_code == 200
     stored = api.get(slug, key).get_json()['stored']
@@ -980,7 +1099,7 @@ def test_published_site(make):
     assert c.get(base + 'og.jpg').get_data() == JPEG
     assert c.get(base + 'music/m9.mp3').get_data() == MP3
     # only what the config names
-    assert a.put_file(slug, key, 'photos/p8-800.jpg', JPEG).status_code == 204        # stored but not committed
+    a.upload(slug, key, 'photos/p8-800.jpg', JPEG)                                    # stored but not committed
     for f in ('photos/p8-800.jpg', 'photos/p1-800.jpg', 'music/m8.mp3', 'music/m9.m4a', 'config.json', 'state.json',
               'media/og.jpg', 'og.png', 'README.md', 'card.html', 'template.CSS', 'ornaments/', 'ornaments/x.svg'):
         assert c.get(base + f).status_code == 404, f
@@ -1024,7 +1143,7 @@ def test_redirect_keeps_the_query_string(api):
 def test_not_public_until_committed_and_uniform_404_page(api):
     key = new_key()
     slug = api.create(key).get_json()['slug']
-    assert api.put_file(slug, key, 'og.jpg', JPEG).status_code == 204
+    api.upload(slug, key, 'og.jpg', JPEG)
     pub, _ = api.publish()
     pages = [api.client.get(p) for p in ('/c/' + slug + '/', '/c/' + slug + '/og.jpg', '/c/no-such-card-23456789/',
                                          '/c/' + pub + '/nothing.js', '/c/' + pub + '/photos/p99-800.jpg')]
@@ -1058,6 +1177,21 @@ def test_expiry_410_and_cleanup(make):
     assert a.client.get('/c/' + slug + '/').status_code == 410
     assert a.delete(slug, key).status_code == 204          # the family can still remove what is left
     assert a.client.get('/c/' + slug + '/').status_code == 404
+
+
+def test_cleanup_removes_og_uploads_whose_commit_never_came(make):
+    clock = Clock()
+    a = Api(make(clock=clock))
+    slug, key = a.publish()
+    sha = a.upload(slug, key, 'og.jpg', JPEG + b'waiting')
+    path = a.store.pending_og_path(slug, sha)
+    assert os.path.isfile(path)
+    assert a.store.cleanup(clock())['tempFiles'] == 0 and os.path.isfile(path)        # less than a day old: kept
+    old = clock() - 86400 - 1
+    os.utime(path, (old, old))
+    assert a.store.cleanup(clock())['tempFiles'] == 1 and not os.path.exists(path)
+    assert a.client.get('/c/' + slug + '/og.jpg').get_data() == JPEG                  # the live picture stays
+    assert a.store.get_card(slug)['bytes'] == a.store.recompute_bytes(slug)
 
 
 def test_uncommitted_cards_removed_after_48_hours(make):
@@ -1338,7 +1472,7 @@ def test_updates_per_hour(make):
     assert a.commit(slug, key, {'config': cfg, 'state': {}, 'baseRev': 2}).status_code == 200
     # file uploads are not commits
     for _ in range(5):
-        assert a.put_file(slug, key, 'og.jpg', JPEG).status_code == 204
+        a.upload(slug, key, 'og.jpg', JPEG)
 
 
 def test_bad_keys_limit(make):
@@ -1461,6 +1595,130 @@ def test_card_base_url_on_its_own_origin(make):
         assert a.client.get(path, base_url='http://cards.localhost').status_code == 404, path
     assert a.client.get('/robots.txt', base_url='http://cards.localhost').status_code == 200
     assert a.client.get('/builder/state.js').status_code == 200
+
+
+SPLIT = {'PUBLIC_BASE_URL': 'http://localhost', 'CARD_BASE_URL': 'http://cards.localhost'}
+# what the card maker itself loads from its own address: photos, the song, and template.css (the gone check)
+BUILDER_FILES = ('template.css', 'photos/p4-800.jpg', 'photos/p4-1600.jpg', 'photos/p6-1600.jpg', 'music/m9.mp3')
+CARD_ONLY_FILES = ('config.js', 'card.css', 'card.js', 'send.css', 'send.js', 'og.jpg', 'ornaments/mandala.svg',
+                   'ornaments/mandala-ink.svg')
+
+
+def test_split_origins_only_photos_song_and_template_css_on_the_builder_address(make):
+    """With CARD_BASE_URL the card maker's own pages (CSP 'self') still need a card's photos and song (private
+    link, preview, backups) and template.css (is the card gone?) from the card maker's address: those are
+    served there with the card address's headers. Everything else — pages, config.js, scripts, og.jpg, anything
+    unknown — is redirected to the card address, query string kept, so no other card file shares the card
+    maker's origin."""
+    a = Api(make(**SPLIT))
+    cards = SPLIT['CARD_BASE_URL']
+    slug, key = a.publish(config=site_config(when=a.clock(), template='emerald'))
+    base = '/c/' + slug
+    c = a.client
+    redirected = (base, base + '/', base + '/index.html', base + '/send.html', base + '/README.md', base + '/photos/',
+                  base + '/photos/p4.jpg', base + '/ornaments/x.svg', base + '//config.js', '/c', '/c/')
+    for path in redirected + tuple(base + '/' + n for n in CARD_ONLY_FILES):
+        for qs in ('', '?to=Sharma%20Family&x=1'):
+            for method in ('GET', 'HEAD'):
+                r = c.open(path + qs, method=method)
+                assert r.status_code == 308 and r.headers['Location'] == cards + path + qs, (method, path + qs)
+    for name in BUILDER_FILES + CARD_ONLY_FILES:
+        assert c.get(base + '/' + name, base_url=cards).status_code == 200, name
+    for name in BUILDER_FILES:
+        here = c.get(base + '/' + name + '?v=1')
+        there = c.get(base + '/' + name + '?v=1', base_url=cards)
+        assert here.status_code == 200 and there.status_code == 200, name
+        assert here.get_data() == there.get_data(), name
+        for h in ('Content-Type', 'Content-Length', 'Cache-Control', 'ETag', 'X-Robots-Tag', 'Content-Security-Policy',
+                  'Cross-Origin-Resource-Policy', 'X-Content-Type-Options', 'Referrer-Policy'):
+            assert here.headers.get(h) == there.headers.get(h), (name, h)
+        assert c.head(base + '/' + name).status_code == 200, name
+    assert c.get(base + '/photos/p4-800.jpg').headers['Cross-Origin-Resource-Policy'] == 'same-origin'
+    assert c.get(base + '/photos/p4-800.jpg').headers['Cache-Control'] == 'public, max-age=86400'
+    r = c.get(base + '/music/m9.mp3', headers={'Range': 'bytes=417-833'})               # song seeking works there too
+    assert r.status_code == 206 and r.get_data() == MP3[417:834]
+    etag = c.get(base + '/template.css').headers['ETag']
+    assert c.get(base + '/template.css', headers={'If-None-Match': etag}).status_code == 304
+    # names a card could have but this one does not: 404 on both addresses (never a redirect)
+    for name in ('photos/p99-800.jpg', 'music/m8.mp3', 'music/m9.m4a'):
+        assert c.get(base + '/' + name).status_code == 404 and c.get(base + '/' + name, base_url=cards).status_code == 404
+    # the card address shows the pages and still answers nothing but /c/ and robots.txt
+    page = c.get(base + '/?to=Sharma%20Family', base_url=cards)
+    assert page.status_code == 200 and page.headers['Content-Security-Policy'] == server.CARD_CSP
+    assert c.get(base + '/send.html', base_url=cards).status_code == 200
+    for path in ('/', '/index.html', '/builder/api.js', '/engine/card.html', '/templates/templates.json', '/api/health',
+                 '/tests/core-device.html', '/api/cards/' + slug):
+        assert c.get(path, base_url=cards).status_code == 404, path
+    assert a.create(new_key(), base_url=cards).status_code == 404
+    assert a.put_file(slug, key, 'og.jpg', JPEG, base_url=cards).status_code == 404
+    assert a.get(slug, key).status_code == 200                                         # the API lives on the builder's address
+
+
+def test_split_redirect_encodes_the_path_again(make, caplog):
+    """The redirect target is built from the decoded request path: it is percent-encoded again, so CR/LF
+    (%0d%0a) cannot break the Location header (that used to be a 500 with a traceback) and odd paths stay
+    on the card address."""
+    a = Api(make(**SPLIT))
+    caplog.set_level(logging.INFO)
+    cases = {
+        '/c/x\r\nSet-Cookie: a=b': '/c/x%0D%0ASet-Cookie:%20a=b',
+        '/c/abc/config.js\n': '/c/abc/config.js%0A',
+        '/c/abc/\xe2\x9c\x93': '/c/abc/%E2%9C%93',                     # UTF-8 bytes of a check mark, as WSGI passes them
+        '/c/abc/50%': '/c/abc/50%25',
+        '/c/abc/a b"<x>': '/c/abc/a%20b%22%3Cx%3E',
+    }
+    for raw, want in cases.items():
+        status, headers, _body = raw_request(a.app, 'GET', raw, headers={'Host': 'localhost'})
+        location = dict(headers)['Location']
+        assert status == 308 and location == SPLIT['CARD_BASE_URL'] + want, (raw, status, location)
+        assert '\r' not in location and '\n' not in location
+        status, _h, _b = raw_request(a.app, 'GET', raw, headers={'Host': 'cards.localhost'})
+        assert status == 404, raw                                       # the card address knows no such card
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize('split', (False, True), ids=('one address', 'CARD_BASE_URL'))
+def test_card_gone_check_answers_404_or_410_on_every_address(make, split):
+    """The card maker asks for c/<slug>/template.css on its own address to learn whether a card is still
+    online (after a DELETE that answered 404): 404 when it never existed, is not published yet or was deleted;
+    410 when it was switched off, has expired or its files were already removed. config.js (card address)
+    answers the same."""
+    clock = Clock()
+    token = 'T' * 40
+    a = Api(make(clock=clock, ADMIN_TOKEN=token, **(SPLIT if split else {})))
+    builder, cards = 'http://localhost', ('http://cards.localhost' if split else 'http://localhost')
+
+    def answers(slug):
+        out = {}
+        for m in ('HEAD', 'GET'):
+            out[('builder', 'template.css', m)] = a.client.open('/c/' + slug + '/template.css', method=m, base_url=builder).status_code
+            out[('cards', 'template.css', m)] = a.client.open('/c/' + slug + '/template.css', method=m, base_url=cards).status_code
+            out[('cards', 'config.js', m)] = a.client.open('/c/' + slug + '/config.js', method=m, base_url=cards).status_code
+        return out
+
+    def only(slug, status):
+        got = answers(slug)
+        assert set(got.values()) == {status}, (slug, got)
+
+    live, _ = a.publish()
+    only(live, 200)
+    only('no-such-card-23456789', 404)
+    only(a.create(new_key()).get_json()['slug'], 404)                               # not published yet
+    deleted, dkey = a.publish()
+    assert a.delete(deleted, dkey).status_code == 204
+    only(deleted, 404)
+    off, okey = a.publish()
+    assert a.req('POST', '/api/admin/cards/' + off + '/disable', headers={'Authorization': 'Bearer ' + token}).status_code == 204
+    only(off, 410)
+    assert a.get(off, okey).status_code == 410 and a.delete(off, okey).status_code == 204   # the family can still remove it
+    only(off, 404)
+    old, okey2 = a.publish()
+    clock.now = a.store.get_card(old)['expires']
+    only(old, 410)
+    assert a.store.cleanup(clock())['expired'] >= 1 and a.store.get_card(old)['purged'] == 1
+    only(old, 410)
+    assert a.delete(old, okey2).status_code == 204
+    only(old, 404)
 
 
 def test_logs_never_contain_keys_tokens_or_card_query_strings(make, caplog, monkeypatch):

@@ -632,6 +632,8 @@ class MediaStore {
 
 const INFO_URLS = ['url', 'sendUrl', 'editUrl'];
 const INFO_TEXTS = ['updatedAt', 'expiresAt', 'og'];
+const SENT_NAME_RE = /^(?:photos\/p[0-9]{1,4}-(?:800|1600)\.jpg|music\/m[0-9]{1,4}\.(?:mp3|m4a|aac))$/;
+const SENT_MAX = 250;
 
 // keeps only the known publish-info fields, each with a sane type
 function cleanInfo(info) {
@@ -649,6 +651,20 @@ function cleanInfo(info) {
   for (const k of INFO_TEXTS) {
     const v = info[k];
     if ((typeof v === 'string' && v.length <= 200) || (typeof v === 'number' && Number.isFinite(v))) out[k] = v;
+  }
+  // `sent`: files this phone uploaded since its last commit ({upload name: sha256 the server answered}, api.js),
+  // so a save that stopped half-way does not send them again
+  if (isObj(info.sent)) {
+    const sent = {};
+    let n = 0;
+    for (const name of Object.keys(info.sent)) {
+      const sha = info.sent[name];
+      if (n < SENT_MAX && SENT_NAME_RE.test(name) && typeof sha === 'string' && /^[0-9a-f]{64}$/.test(sha)) {
+        sent[name] = sha;
+        n++;
+      }
+    }
+    if (n) out.sent = sent;
   }
   return out;
 }

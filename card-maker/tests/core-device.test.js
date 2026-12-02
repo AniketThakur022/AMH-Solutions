@@ -77,6 +77,31 @@ const jpegBytes = (n) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), B
 const mp3Bytes = (n) => Buffer.concat([Buffer.from([0xff, 0xfb, 0x90, 0x64]), Buffer.alloc(Math.max(0, n - 4))]);
 const aacBytes = (n) => Buffer.concat([Buffer.from([0xff, 0xf1, 0x50, 0x80]), Buffer.alloc(Math.max(0, n - 4))]);
 const newKey = () => crypto.randomBytes(32).toString('base64url');
+const sha256Hex = (b) => crypto.createHash('sha256').update(b).digest('hex');
+const eqJ = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const CARD_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
+  "font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; " +
+  "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+
+// a request whose path is sent exactly as given (no URL normalisation of %2e%2e or ..)
+function rawReq(method, rawPath, { headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? null : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+    const r = http.request({ host: '127.0.0.1', port: PORT + 1, method, path: rawPath, headers: { ...(data ? { 'Content-Length': data.length } : {}), ...headers } }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        let json = null;
+        try { json = JSON.parse(buf.toString('utf8')); } catch (e) { json = null; }
+        resolve({ status: res.statusCode, headers: res.headers, buf, text: buf.toString('utf8'), json });
+      });
+    });
+    r.on('error', reject);
+    if (data) r.write(data);
+    r.end();
+  });
+}
 
 async function mockProtocolGroup() {
   const out = [];
@@ -118,22 +143,28 @@ async function mockProtocolGroup() {
     g0.json.committed === false && g0.json.state === null && JSON.stringify(g0.json.stored) === '[]' && g0.json.updatedAt === null &&
     Math.abs(Date.parse(g0.json.expiresAt) - Date.now() - 48 * 3600e3) < 60e3 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(g0.json.expiresAt), g0.json);
 
-  const put = (name, body, k = key) => req('PUT', MOCK + '/api/cards/' + slug + '/files/' + name, { headers: { ...W, 'X-Edit-Key': k, 'Content-Type': 'application/octet-stream' }, body });
+  const put = (name, body, k = key, extra = {}) => req('PUT', MOCK + '/api/cards/' + slug + '/files/' + name, { headers: { ...W, 'X-Edit-Key': k, 'Content-Type': 'application/octet-stream', ...extra }, body });
   const badNames = await Promise.all(['index.html', 'photos/p1-900.jpg', 'photos/../config.json', 'music/m1.ogg', 'photos/x1-800.jpg'].map((n) => put(n, jpegBytes(100))));
   t('only §8.1 file names are accepted (400 invalid otherwise)', badNames.every((r) => r.status === 400), badNames.map((r) => r.status));
   const notJpeg = await put('photos/p3-800.jpg', Buffer.from('<html>not a photo</html>'));
   const tooBig = await put('photos/p3-800.jpg', jpegBytes(1.5 * 1048576 + 1));
   const wrongMagic = await put('music/m9.mp3', aacBytes(2000));
-  const okMp3 = await put('music/m9.mp3', mp3Bytes(5000));
-  const okAac = await put('music/m8.aac', aacBytes(3000));
-  const okPhoto = await put('photos/p3-800.jpg', jpegBytes(2000));
-  const okLarge = await put('photos/p3-1600.jpg', jpegBytes(3 * 1048576));
+  const good = [['music/m9.mp3', mp3Bytes(5000)], ['music/m8.aac', aacBytes(3000)], ['photos/p3-800.jpg', jpegBytes(2000)], ['photos/p3-1600.jpg', jpegBytes(3 * 1048576)]];
+  const goodAnswers = [];
+  for (const [name, bytes] of good) goodAnswers.push(await put(name, bytes));
   const ogTooBig = await put('og.jpg', jpegBytes(300 * 1024 + 1));
   const noKey = await put('photos/p4-800.jpg', jpegBytes(100), newKey());
-  t('uploads: JPEG/music magic bytes checked (400), sizes checked (413), wrong key 404, good files 204',
-    notJpeg.status === 400 && tooBig.status === 413 && tooBig.json.code === 'too_large' && wrongMagic.status === 400 && okMp3.status === 204 &&
-    okAac.status === 204 && okPhoto.status === 204 && okLarge.status === 204 && ogTooBig.status === 413 && noKey.status === 404,
-    [notJpeg.status, tooBig.status, wrongMagic.status, okMp3.status, okAac.status, okPhoto.status, okLarge.status, ogTooBig.status, noKey.status]);
+  t('uploads: JPEG/music magic bytes checked (400), sizes checked (413), wrong key 404; good files → 200 {sha256, size} of the bytes received',
+    notJpeg.status === 400 && tooBig.status === 413 && tooBig.json.code === 'too_large' && wrongMagic.status === 400 && ogTooBig.status === 413 && noKey.status === 404 &&
+    goodAnswers.every((r, i) => r.status === 200 && eqJ(r.json, { sha256: sha256Hex(good[i][1]), size: good[i][1].length })),
+    [notJpeg.status, tooBig.status, wrongMagic.status, ogTooBig.status, noKey.status, goodAnswers.map((r) => [r.status, r.json])]);
+  t('upload errors carry the real server\'s sentence and no `field` (a "Fix this" would send people to the wrong step)',
+    [...badNames, notJpeg, wrongMagic].every((r) => r.json && r.json.code === 'invalid' && !('field' in r.json)) && badNames[0].json.error === 'This file name is not allowed.' &&
+    notJpeg.json.error === 'This file is not a JPEG photo.' && wrongMagic.json.error === 'This song file does not match its type (MP3, M4A or AAC).' &&
+    !('field' in badKey.json), [badNames[0].json, notJpeg.json, wrongMagic.json, badKey.json]);
+  const dotted = await rawReq('PUT', '/api/cards/' + slug + '/files/photos/%2e%2e/og.jpg', { headers: { ...W, 'X-Edit-Key': key }, body: jpegBytes(100) });
+  t('a file name with %2e%2e is refused as a name (400 invalid), not read as another path — as on the real server', dotted.status === 400 &&
+    dotted.json.code === 'invalid', [dotted.status, dotted.json]);
 
   const st = S.newState(REGISTRY);
   st.bride.name = 'Aditi';
@@ -176,16 +207,61 @@ async function mockProtocolGroup() {
   const ogOff = await commit({ config, state: st, baseRev: 2, og: false });
   const afterOff = await req('GET', MOCK + '/api/cards/' + slug, { headers: { 'X-Edit-Key': key } });
   const ogOn = await commit({ config, state: st, baseRev: 3, og: true });
-  await put('og.jpg', jpegBytes(7000));
-  const ogOn2 = await commit({ config, state: st, baseRev: 3, og: true });
+  const ogBytes = jpegBytes(7000);
+  const ogPut = await put('og.jpg', ogBytes);
+  const ogWaits = await req('GET', MOCK + '/c/' + slug + '/og.jpg');
+  const ogNoSha = await commit({ config, state: st, baseRev: 3, og: true });
+  const ogOn2 = await commit({ config, state: st, baseRev: 3, og: true, files: { 'og.jpg': ogPut.json.sha256 } });
+  const ogLive = await req('GET', MOCK + '/c/' + slug + '/og.jpg');
   const badOg = await commit({ config, state: st, baseRev: 4, og: 'yes' });
-  t('og flag: false deletes a stored og.jpg; true makes it required (409 missing) until uploaded; not a boolean → 400', ogOff.status === 200 &&
-    !afterOff.json.stored.includes('og.jpg') && ogOn.status === 409 && JSON.stringify(ogOn.json.missing) === '["og.jpg"]' && ogOn2.status === 200 && badOg.status === 400,
-    [ogOff.status, afterOff.json.stored, ogOn.json, ogOn2.status, badOg.status]);
+  t('og flag: false deletes a stored og.jpg; true makes it required (409 missing); og.jpg of a published card waits until a commit names its sha256; ' +
+    'not a boolean → 400', ogOff.status === 200 && !afterOff.json.stored.includes('og.jpg') && ogOn.status === 409 && eqJ(ogOn.json.missing, ['og.jpg']) &&
+    ogPut.status === 200 && ogWaits.status === 404 && ogNoSha.status === 409 && ogOn2.status === 200 && ogLive.buf.equals(ogBytes) && badOg.status === 400,
+    [ogOff.status, afterOff.json.stored, ogOn.json, ogPut.status, ogWaits.status, ogNoSha.status, ogOn2.status, badOg.status]);
+  const nextOg = jpegBytes(7100);
+  const nextPut = await put('og.jpg', nextOg);
+  const live1 = await req('GET', MOCK + '/c/' + slug + '/og.jpg');
+  const stWait = (await req('GET', MOCK + '/__mock/state')).json.cards.find((c) => c.slug === slug);
+  const stale1 = await commit({ config, state: st, baseRev: 1, og: true, files: { 'og.jpg': nextPut.json.sha256 } });
+  const live2 = await req('GET', MOCK + '/c/' + slug + '/og.jpg');
+  t('another og.jpg upload does not change the live picture (it waits, listed in waitingOg) — not even when its commit is refused',
+    live1.buf.equals(ogBytes) && eqJ(stWait.waitingOg, [nextPut.json.sha256]) && stale1.status === 409 && live2.buf.equals(ogBytes), [stWait.waitingOg, stale1.status]);
   const sameBytes = await put('photos/' + p2.id + '-800.jpg', jpegBytes(1500));
   const otherBytes = await put('photos/' + p2.id + '-800.jpg', jpegBytes(1600));
-  t('re-uploading a photo the live card shows: same bytes → 204, different bytes → 409 changed', sameBytes.status === 204 && otherBytes.status === 409 &&
-    otherBytes.json.code === 'changed', [sameBytes.status, otherBytes.json]);
+  const forced = await put('photos/' + p2.id + '-800.jpg', jpegBytes(1600), key, { 'X-WCM-Force': '1' });
+  t('re-uploading a photo the live card shows: same bytes → 200, different bytes → 409 changed (no header changes that)', sameBytes.status === 200 &&
+    otherBytes.status === 409 && otherBytes.json.code === 'changed' && forced.status === 409, [sameBytes.status, otherBytes.json, forced.status]);
+  // the commit checks the bytes it names (another phone's unfinished upload under the same name must not go live)
+  const st3 = JSON.parse(JSON.stringify(st));
+  const p3 = S.addPhotoEntry(st3, { w: 900, h: 1200, sig: '3-3' });
+  const config3 = S.toEngineConfig(st3, { registry: REGISTRY, mode: 'site' });
+  const mine = { s: jpegBytes(1700), l: jpegBytes(2700) };
+  const putS = await put('photos/' + p3.id + '-800.jpg', mine.s);
+  const putL = await put('photos/' + p3.id + '-1600.jpg', mine.l);
+  await put('photos/' + p3.id + '-800.jpg', jpegBytes(1701));                   // the other phone's bytes, same name
+  const files3 = { ['photos/' + p3.id + '-800.jpg']: putS.json.sha256, ['photos/' + p3.id + '-1600.jpg']: putL.json.sha256 };
+  const checked = await commit({ config: config3, state: st3, baseRev: 4, files: files3 });
+  const notLive = await req('GET', MOCK + '/c/' + slug + '/photos/' + p3.id + '-800.jpg');
+  await put('photos/' + p3.id + '-800.jpg', mine.s);
+  const checked2 = await commit({ config: config3, state: st3, baseRev: 4, files: files3 });
+  const live3 = await req('GET', MOCK + '/c/' + slug + '/photos/' + p3.id + '-800.jpg');
+  const badFiles = await Promise.all([{ x: 1 }, [], { ['photos/' + p3.id + '-800.jpg']: 'ABC' }, { 'config.json': 'a'.repeat(64) }]
+    .map((files) => commit({ config: config3, state: st3, baseRev: 5, files })));
+  t('commit names the sha256 of its uploads: other bytes stored under such a name → 409 missing [that name], nothing goes live; after sending ' +
+    'it again → 200 with those bytes; a malformed `files` → 400 (no field)', checked.status === 409 && eqJ(checked.json.missing, ['photos/' + p3.id + '-800.jpg']) &&
+    notLive.status === 404 && checked2.status === 200 && live3.buf.equals(mine.s) && badFiles.every((r) => r.status === 400 && !('field' in r.json)),
+    [checked.json, notLive.status, checked2.json, badFiles.map((r) => r.status)]);
+  // /c/ answers carry the card headers, as on the real server; config.js revalidates with its ETag
+  const cfgA = await req('GET', MOCK + '/c/' + slug + '/config.js');
+  const cfgB = await req('GET', MOCK + '/c/' + slug + '/config.js', { headers: { 'If-None-Match': cfgA.headers.etag || 'none' } });
+  const page404 = await req('GET', MOCK + '/c/' + slug + '/photos/p999-800.jpg');
+  const robots = await req('GET', MOCK + '/robots.txt');
+  const cardHeaders = (r) => r.headers['content-security-policy'] === CARD_CSP && r.headers['x-robots-tag'] === 'noindex, nofollow, noarchive, noimageindex';
+  t('/c/ answers: card CSP and X-Robots-Tag on every answer (also 404, with no-cache and the "could not be found" page); config.js ETag → 304; ' +
+    'robots.txt 200', cardHeaders(cfgA) && cfgA.headers['cache-control'] === 'no-cache' && /^"[0-9a-f]{32}"$/.test(cfgA.headers.etag) && cfgB.status === 304 &&
+    page404.status === 404 && cardHeaders(page404) && page404.headers['cache-control'] === 'no-cache' && page404.text.includes('This invitation could not be found.') &&
+    robots.status === 200 && robots.text === 'User-agent: *\nDisallow:\n',
+    [cfgA.headers, cfgB.status, page404.status, page404.headers, robots.status]);
   const old = await commit({ config: { ...config, date: '2020-01-10' }, state: st, baseRev: 4 });
   t('a wedding date whose 120 days are already over → 400 invalid, field date', old.status === 400 && old.json.code === 'invalid' && old.json.field === 'date', old.json);
 
@@ -219,7 +295,7 @@ async function mockProtocolGroup() {
   const limited = await req('PUT', MOCK + '/api/cards/' + s2 + '/files/og.jpg', { headers: { ...W, 'X-Edit-Key': k2 }, body: jpegBytes(500) });
   const okNext = await req('PUT', MOCK + '/api/cards/' + s2 + '/files/og.jpg', { headers: { ...W, 'X-Edit-Key': k2 }, body: jpegBytes(500) });
   t('knob failNext: 429 with retryAfter + Retry-After, once; the next request is processed', limited.status === 429 && limited.json.code === 'rate_limited' &&
-    limited.json.retryAfter === 120 && limited.headers['retry-after'] === '120' && okNext.status === 204, [limited.status, limited.json, okNext.status]);
+    limited.json.retryAfter === 120 && limited.headers['retry-after'] === '120' && okNext.status === 200, [limited.status, limited.json, okNext.status]);
   const fresh = newKey();
   const s3 = (await req('POST', MOCK + '/api/cards', { headers: { ...W, 'X-Edit-Key': fresh }, body: names })).json.slug;
   const plain = S.newState(REGISTRY);
@@ -281,7 +357,7 @@ function installHelpers(registry) {
       return null;
     } catch (e) {
       const o = {};
-      for (const k of ['name', 'code', 'status', 'message', 'field', 'rev', 'updatedAt', 'retryAfter', 'missing']) if (e && e[k] !== undefined) o[k] = e[k];
+      for (const k of ['name', 'code', 'status', 'message', 'field', 'rev', 'updatedAt', 'retryAfter', 'missing', 'renamed']) if (e && e[k] !== undefined) o[k] = e[k];
       return o;
     }
   };
@@ -324,6 +400,11 @@ function installHelpers(registry) {
     return out;
   };
   window.luma = (p) => Math.round(0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]);
+  // colour of the middle of a JPEG: hue 10–70 photos are red/olive (r > b), hue 200–260 photos are blue (b > r)
+  window.middleRgb = async (blob) => {
+    const [w, h] = await dims(blob);
+    return (await rgbAt(blob, [[Math.floor(w / 2), Math.floor(h / 2)]]))[0];
+  };
   window.photoFile = async (w, h, o = {}) => new File([await WCMGen.jpeg(w, h, { label: o.label || '', hue: o.hue || 20, exifOrientation: o.exif })],
     o.name || 'photo.jpg', { type: 'image/jpeg', lastModified: o.lastModified || 1700000000000 });
   window.sampleState = (o = {}) => {
@@ -370,6 +451,15 @@ function installHelpers(registry) {
   window.mock = async (cfg) => (await fetch('/__mock/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) })).json();
   window.mockState = async () => (await fetch('/__mock/state')).json();
   window.filePuts = (log) => log.filter((e) => e.method === 'PUT' && e.path.includes('/files/')).map((e) => e.path.split('/files/')[1]);
+  // knob: every try of the next commit of this card breaks off (4G drops, the app is switched away)
+  window.COMMIT_STOPS = (slug) => ({ path: '/api/cards/' + slug, method: 'PUT', status: 0, times: 3 });
+  // the live card as the mock has it: its config and the sha256 of every file that config uses (+ og.jpg)
+  window.liveCard = async () => {
+    const card = (await mockState()).cards[0];
+    const names = Object.keys(card.config.photos).flatMap((id) => ['photos/' + id + '-800.jpg', 'photos/' + id + '-1600.jpg'])
+      .concat(card.config.music ? [card.config.music] : [], card.files['og.jpg'] ? ['og.jpg'] : []);
+    return { rev: card.rev, config: JSON.stringify(card.config), files: Object.fromEntries(names.map((n) => [n, card.files[n] && card.files[n].sha256])), card };
+  };
   window.MSG = {
     offline: 'No internet right now — your card is safe on this phone. Try again.',
     tooLarge: 'This file is too big for the server.',
@@ -1525,15 +1615,371 @@ async function phoneBLatestAndDelete() {
 async function phoneAAfterDelete() {
   const t = T();
   const c = window.A;
+  const slug = (await c.store.loadPublishInfo(c.id)).slug;
   await mock({ clearLog: true });
   const e = await errOf(() => DEV.api.deleteCard({ store: c.store, cardId: c.id }));
-  const log = (await mockState()).log.map((x) => x.method + ' ' + x.path.split('/').slice(0, 3).join('/') + ' ' + x.status);
+  const raw = (await mockState()).log;
+  const log = raw.map((x) => x.method + ' ' + x.path.split('/').slice(0, 3).join('/') + ' ' + x.status);
   t('removing it on the other phone afterwards: 404, the public page is gone too → done, the info is forgotten', e === null &&
     (await c.store.loadPublishInfo(c.id)) === null && log.includes('DELETE /api/cards 404') && log.some((l) => /^HEAD \/c\/[a-z0-9-]+ 404$/.test(l)), { e, log });
+  t('… the check asks for the card\'s template.css (served on the builder\'s own address in every deployment)', raw.filter((x) => x.path.startsWith('/c/')).map((x) => x.method + ' ' + x.path + ' ' + x.status).join() ===
+    'HEAD /c/' + slug + '/template.css 404' && raw.every((x) => x.host === location.host), raw);
   const pending = await DEV.store.openStore({ registry: REG });
   const id = await pending.createCard(sampleState());
   await pending.savePublishInfo(id, { editKey: 'k'.repeat(43), pending: true });
   t('deleteCard of a card that never got a slug just forgets the info', (await DEV.api.deleteCard({ store: pending, cardId: id })) === undefined && (await pending.loadPublishInfo(id)) === null);
+  return t.out;
+}
+
+/* "Replace it with mine" when both phones made the same new photo and song ids (ids are counted per phone and
+   both continue from the published `seq`). A live file never changes on the server, so the forcing phone gives
+   its colliding photo and song fresh ids before anything is sent: the online card stays as it is until the commit
+   (also when the force is interrupted), and names are never reused (guests' browsers keep photos for a day). */
+
+async function collideP1() {
+  await mock({ reset: true });
+  await deleteDb();
+  const c = await newCard({ photos: [{ w: 1200, h: 1600, hue: 10, lastModified: 61 }, { w: 1600, h: 1200, hue: 40, lastModified: 62 }], song: true });
+  const info = await pub(c);
+  window.P = c;
+  return { slug: info.slug, editKey: info.editKey, seq: c.st.seq, hero: c.st.cover[0] };
+}
+
+async function collideQ({ slug, editKey, seq, hero }) {
+  const t = T();
+  await deleteDb();
+  const store = await DEV.store.openStore({ registry: REG });
+  const r = await DEV.api.openPublishedCard({ store, slug, editKey, registry: REG });
+  const { state: st, media: m } = await store.loadCard(r.cardId);
+  t('(setup) phone Q continues from the published id counter', st.seq === seq, [st.seq, seq]);
+  const [pid] = await addPhotos(st, m, [{ w: 1000, h: 1500, hue: 200, lastModified: 71 }]);
+  const mid = await addSong(st, m, 14);
+  st.cover = [pid, ...st.cover.filter((id) => id !== pid)];        // Q's new photo opens the card (and makes og.jpg)
+  st.venue.name = 'Hotel Q';
+  const info = await DEV.api.publishCard({ store, cardId: r.cardId, state: st, media: m, registry: REG });
+  const card = (await mockState()).cards[0];
+  t('phone Q publishes its new photo ' + pid + ' and song ' + mid + ' (rev 2)', info.rev === 2 && !info.renamed &&
+    card.files['photos/' + pid + '-800.jpg'].sha256 === (await sha(await m.get('photo:' + pid + ':s'))) &&
+    card.files['music/' + mid + '.mp3'].sha256 === (await sha(await m.get('music:' + mid))), info);
+  const rgb = await middleRgb(await (await fetch('/c/' + slug + '/og.jpg')).blob());
+  t('(setup) og.jpg is now made from Q\'s photo (blue)', rgb[2] > rgb[0] + 40, rgb);
+  window.Q = { store, id: r.cardId, st, m };
+  return { out: t.out, slug, pid, mid, hero };
+}
+
+async function collideP2({ slug, pid, mid, hero }) {
+  const t = T();
+  const c = window.P;
+  const [mine] = await addPhotos(c.st, c.m, [{ w: 1000, h: 1500, hue: 300, lastModified: 81 }]);
+  const song = await addSong(c.st, c.m, 16);
+  c.st.venue.name = 'Hotel P';
+  t('(setup) phone P made the same new ids for a different photo and song', mine === pid && song === mid && c.st.cover[0] === hero, [mine, song, c.st.cover]);
+  const myBytes = { s: await sha(await c.m.get('photo:' + pid + ':s')), l: await sha(await c.m.get('photo:' + pid + ':l')), song: await sha(await c.m.get('music:' + mid)) };
+  await mock({ clearLog: true });
+  const e = await errOf(() => pub(c));
+  let ms = await mockState();
+  t('saving without force → 409 changed, nothing uploaded, nothing renamed', e && e.status === 409 && e.code === 'changed' && filePuts(ms.log).length === 0 &&
+    c.st.photos.some((p) => p.id === pid), { e, log: ms.log });
+
+  // "Replace it with mine", but every try of the commit breaks off (4G drops, the app is switched away)
+  const before = await liveCard();
+  await mock({ clearLog: true, failNext: COMMIT_STOPS(slug) });
+  const stopped = await errOf(() => pub(c, { force: true }));
+  ms = await mockState();
+  const after = await liveCard();
+  const newPid = c.st.photos[c.st.photos.length - 1].id;
+  const newMid = c.st.music.id;
+  t('an interrupted "Replace it with mine" → ApiError offline, which says what was renamed', stopped && stopped.status === 0 && stopped.code === 'offline' &&
+    eq(stopped.renamed, { [pid]: newPid, [mid]: newMid }), stopped);
+  t('… the online card is exactly as it was: same version, same config, the same bytes in every file it uses, the same og.jpg',
+    after.rev === 2 && after.config === before.config && eq(after.files, before.files), { before: before.files, after: after.files });
+  t('… because P\'s colliding photo and song got fresh ids first (' + pid + ' → ' + newPid + ', ' + mid + ' → ' + newMid + ') and went up under those',
+    newPid !== pid && newMid !== mid && !JSON.stringify(c.st).includes('"' + pid + '"') && !JSON.stringify(c.st).includes('"' + mid + '"') &&
+    eq(filePuts(ms.log).sort(), ['music/' + newMid + '.mp3', 'og.jpg', 'photos/' + newPid + '-1600.jpg', 'photos/' + newPid + '-800.jpg']) &&
+    c.st.cover[0] === hero && ms.cards[0].waitingOg.length === 1, { ids: [newPid, newMid], puts: filePuts(ms.log), cover: c.st.cover });
+  const oldKept = c.m.isLocal('photo:' + pid + ':s') && c.m.isLocal('photo:' + pid + ':l') && c.m.isLocal('music:' + mid);
+  const saved = await c.store.loadCard(c.id);
+  t('… the new ids are saved on the phone (media copied to the new keys; the old ones stay until the card is opened again, then go; ' +
+    'nothing dropped)', oldKept && saved.state.photos.some((p) => p.id === newPid) &&
+    saved.state.music.id === newMid && eq(saved.dropped, { photos: 0, music: false }) && saved.media.isLocal('photo:' + newPid + ':l') &&
+    !saved.media.has('photo:' + pid + ':s') && !saved.media.has('music:' + mid) && (await sha(await saved.media.get('photo:' + newPid + ':l'))) === myBytes.l &&
+    saved.state.seq > Math.max(+newPid.slice(1), +newMid.slice(1)), { keys: saved.media.keys(), seq: saved.state.seq });
+  t('… P\'s next normal save is still refused (409 changed): the online card stays Q\'s until P replaces it', (await errOf(() => pub(c))).code === 'changed');
+
+  // trying again: the photo and song that already went up are not sent again (the commit names their hashes)
+  await mock({ clearLog: true });
+  const info = await pub(c, { force: true });
+  ms = await mockState();
+  const card = ms.cards[0];
+  t('"Replace it with mine" again → rev 3; only og.jpg is sent again (the photo and song are known to be there)', info.rev === 3 &&
+    eq(filePuts(ms.log), ['og.jpg']) && eq(info.renamed, undefined), { rev: info.rev, puts: filePuts(ms.log), renamed: info.renamed });
+  t('… the card shows P\'s photo and song under the fresh ids; Q\'s ' + pid + ' and ' + mid + ' are gone from the server',
+    card.files['photos/' + newPid + '-800.jpg'].sha256 === myBytes.s && card.files['photos/' + newPid + '-1600.jpg'].sha256 === myBytes.l &&
+    card.files['music/' + newMid + '.mp3'].sha256 === myBytes.song && !card.files['photos/' + pid + '-800.jpg'] && !card.files['music/' + mid + '.mp3'] &&
+    card.config.heroPhotos[0] === hero && newPid in card.config.photos && !(pid in card.config.photos) && card.config.music === 'music/' + newMid + '.mp3' &&
+    card.state.venue.name === 'Hotel P', { files: Object.keys(card.files), hero: card.config.heroPhotos, photos: Object.keys(card.config.photos) });
+  const served = await Promise.all(['-800.jpg', '-1600.jpg'].map(async (v) => sha(await (await fetch('/c/' + slug + '/photos/' + newPid + v)).blob())));
+  const oldName = await fetch('/c/' + slug + '/photos/' + pid + '-800.jpg');
+  t('… guests get P\'s photo at its new address; the old address answers 404 (never other bytes)', served[0] === myBytes.s && served[1] === myBytes.l &&
+    oldName.status === 404, [served, oldName.status]);
+  const rgb = await middleRgb(await (await fetch('/c/' + slug + '/og.jpg')).blob());
+  t('… og.jpg is made from P\'s own cover photo (red, not Q\'s blue)', rgb[0] > rgb[2] + 40 && card.waitingOg.length === 0, rgb);
+  t('… the upload record is cleared once the version is online', !('sent' in (await c.store.loadPublishInfo(c.id))));
+
+  // the first, successful try: the result names what was renamed (UI-2 can say so)
+  const d = await newCard({ photos: [{ w: 900, h: 1200, hue: 0, lastModified: 83 }] });
+  const dInfo = await pub(d);
+  const remoteSeq = d.st.seq;
+  const other = await DEV.store.openStore({ registry: REG });
+  const oid = await other.createCard(JSON.parse(JSON.stringify(d.st)));
+  await other.savePublishInfo(oid, { ...dInfo });
+  const om = other.media(oid);
+  for (const k of d.m.keys()) await om.set(k, await d.m.get(k));
+  const ost = (await other.loadCard(oid)).state;
+  const [x] = await addPhotos(d.st, d.m, [{ w: 1000, h: 1500, hue: 120, lastModified: 84 }]);
+  await pub(d);                                                       // "phone D" saves p<x>
+  const [y] = await addPhotos(ost, om, [{ w: 1500, h: 1000, hue: 250, lastModified: 85 }]);
+  const res = await DEV.api.publishCard({ store: other, cardId: oid, state: ost, media: om, registry: REG, force: true });
+  t('a successful "Replace it with mine" returns renamed {old: new} and changes the state it was given, in place (new id = the online seq)',
+    x === y && res.rev === 3 && res.renamed && Object.keys(res.renamed).length === 1 && res.renamed[y] === ost.photos[ost.photos.length - 1].id &&
+    res.renamed[y] === 'p' + (remoteSeq + 1) && ost.seq === remoteSeq + 2, { x, y, renamed: res.renamed, ids: ost.photos.map((p) => p.id), seq: ost.seq });
+  window.P.info = info;
+  return t.out;
+}
+
+async function collideQLatest({ pid, mid }) {
+  const t = T();
+  const { store, id, m } = window.Q;
+  const e = await errOf(() => DEV.api.publishCard({ store, cardId: id, state: window.Q.st, media: m, registry: REG }));
+  t('phone Q is told the card changed (409)', e && e.code === 'changed' && e.rev === 3, e);
+  const info = await store.loadPublishInfo(id);
+  await mock({ clearLog: true });
+  await DEV.api.openPublishedCard({ store, slug: info.slug, editKey: info.editKey, registry: REG });
+  const { state: st, media } = await store.loadCard(id);
+  const card = (await mockState()).cards.find((c) => c.slug === info.slug);
+  const fresh = st.photos[st.photos.length - 1].id;
+  const small = await media.get('photo:' + fresh + ':s');
+  const large = await media.get('photo:' + fresh + ':l');
+  const song = await media.get('music:' + st.music.id);
+  t('"Load the latest version" on Q: P\'s photo and song (under their new ids) with P\'s bytes; Q\'s own ' + pid + ' and ' + mid + ' are gone',
+    fresh !== pid && st.music.id !== mid && (await sha(small)) === card.files['photos/' + fresh + '-800.jpg'].sha256 &&
+    (await sha(large)) === card.files['photos/' + fresh + '-1600.jpg'].sha256 && (await sha(song)) === card.files['music/' + st.music.id + '.mp3'].sha256 &&
+    !media.has('photo:' + pid + ':s') && !media.has('music:' + mid) && st.venue.name === 'Hotel P', { keys: media.keys() });
+  return t.out;
+}
+
+/* Another phone's unfinished upload under the same id (its save stopped after the uploads): the stored file is
+   not this phone's, so it is sent again — the card must never show the other phone's picture. */
+
+async function unfinishedP1() {
+  await mock({ reset: true });
+  await deleteDb();
+  const c = await newCard({ photos: [{ w: 1200, h: 1600, hue: 10, lastModified: 161 }] });
+  const info = await pub(c);
+  window.U = c;
+  return { slug: info.slug, editKey: info.editKey };
+}
+
+async function unfinishedQ({ slug, editKey }) {
+  const t = T();
+  await deleteDb();
+  const store = await DEV.store.openStore({ registry: REG });
+  const r = await DEV.api.openPublishedCard({ store, slug, editKey, registry: REG });
+  const { state: st, media: m } = await store.loadCard(r.cardId);
+  const [qid] = await addPhotos(st, m, [{ w: 1000, h: 1500, hue: 200, lastModified: 171 }]);
+  await mock({ clearLog: true, failNext: COMMIT_STOPS(slug) });
+  const e = await errOf(() => DEV.api.publishCard({ store, cardId: r.cardId, state: st, media: m, registry: REG }));
+  const card = (await mockState()).cards[0];
+  const qsha = await sha(await m.get('photo:' + qid + ':s'));
+  t('phone Q\'s save stops after its uploads: ' + qid + ' is stored (Q\'s bytes) but not on the card', e && e.code === 'offline' &&
+    card.files['photos/' + qid + '-800.jpg'].sha256 === qsha && !(qid in card.config.photos), { e, files: Object.keys(card.files) });
+  const sent = (await store.loadPublishInfo(r.cardId)).sent || {};
+  t('… phone Q noted what it sent (publish info `sent`: name → sha256)', sent['photos/' + qid + '-800.jpg'] === qsha && /^[0-9a-f]{64}$/.test(sent['photos/' + qid + '-1600.jpg'] || ''), sent);
+  window.UQ = { store, id: r.cardId, st, m };
+  return { out: t.out, slug, qid, qsha };
+}
+
+async function unfinishedP2({ slug, qid, qsha }) {
+  const t = T();
+  const c = window.U;
+  const [pid] = await addPhotos(c.st, c.m, [{ w: 1600, h: 1000, hue: 0, lastModified: 172 }]);
+  t('(setup) phone P made the same id for its own photo', pid === qid, [pid, qid]);
+  await mock({ clearLog: true });
+  const info = await pub(c);
+  const ms = await mockState();
+  const mine = { s: await sha(await c.m.get('photo:' + pid + ':s')), l: await sha(await c.m.get('photo:' + pid + ':l')) };
+  const files = ms.cards[0].files;
+  t('P saves normally (rev 2): the stored ' + pid + ' is not P\'s upload, so it is sent again and the card shows P\'s photo', info.rev === 2 &&
+    files['photos/' + pid + '-800.jpg'].sha256 === mine.s && files['photos/' + pid + '-1600.jpg'].sha256 === mine.l && mine.s !== qsha &&
+    filePuts(ms.log).includes('photos/' + pid + '-800.jpg') && filePuts(ms.log).includes('photos/' + pid + '-1600.jpg'), { puts: filePuts(ms.log) });
+  const served = await sha(await (await fetch('/c/' + slug + '/photos/' + pid + '-800.jpg')).blob());
+  t('… guests get P\'s photo', served === mine.s);
+  return t.out;
+}
+
+// both phones' saves stop half-way, with the same new id; the phone that tries again first wins, with its own bytes
+async function doubleQ1() {
+  const t = T();
+  const { store, id } = window.UQ;
+  const r = await DEV.api.openPublishedCard({ store, slug: (await store.loadPublishInfo(id)).slug, editKey: (await store.loadPublishInfo(id)).editKey, registry: REG });
+  const loaded = await store.loadCard(r.cardId);
+  Object.assign(window.UQ, { st: loaded.state, m: loaded.media });
+  const [yid] = await addPhotos(loaded.state, loaded.media, [{ w: 1000, h: 1500, hue: 160, lastModified: 181 }]);
+  const slug = (await store.loadPublishInfo(id)).slug;
+  await mock({ clearLog: true, failNext: COMMIT_STOPS(slug) });
+  const e = await errOf(() => DEV.api.publishCard({ store, cardId: id, state: loaded.state, media: loaded.media, registry: REG }));
+  t('(setup) Q loads the latest, adds ' + yid + '; its save stops after the uploads', e && e.code === 'offline' && r.cardId === id, e);
+  return { out: t.out, slug, yid, ysha: await sha(await loaded.media.get('photo:' + yid + ':s')) };
+}
+
+async function doubleP({ slug, yid, ysha }) {
+  const t = T();
+  const c = window.U;
+  const [pid] = await addPhotos(c.st, c.m, [{ w: 1600, h: 1000, hue: 60, lastModified: 182 }]);
+  t('(setup) phone P made the same id ' + pid + ' for another photo', pid === yid, [pid, yid]);
+  await mock({ clearLog: true, failNext: COMMIT_STOPS(slug) });
+  const e = await errOf(() => pub(c));
+  const card = (await mockState()).cards[0];
+  t('(setup) P\'s save also stops after its uploads, which replaced Q\'s stored ' + pid, e && e.code === 'offline' &&
+    card.files['photos/' + pid + '-800.jpg'].sha256 !== ysha, e);
+  return t.out;
+}
+
+async function doubleQ2({ slug, yid, ysha }) {
+  const t = T();
+  const { store, id, st, m } = window.UQ;
+  await mock({ clearLog: true });
+  const info = await DEV.api.publishCard({ store, cardId: id, state: st, media: m, registry: REG });
+  const ms = await mockState();
+  const files = ms.cards[0].files;
+  const puts = filePuts(ms.log);
+  t('Q tries again: the commit names the hashes Q noted → 409 missing for ' + yid + ' (P\'s bytes are stored there) → sent again → rev 3 with Q\'s photo',
+    info.rev === 3 && files['photos/' + yid + '-800.jpg'].sha256 === ysha && ms.log.some((x) => x.method === 'PUT' && x.path === '/api/cards/' + slug && x.status === 409) &&
+    puts.filter((n) => n === 'photos/' + yid + '-800.jpg').length === 1, { rev: info.rev, puts, log: ms.log.map((x) => x.method + ' ' + x.path + ' ' + x.status) });
+  t('… guests get Q\'s photo', (await sha(await (await fetch('/c/' + slug + '/photos/' + yid + '-800.jpg')).blob())) === ysha);
+  return t.out;
+}
+
+async function doubleP3({ slug, yid, ysha }) {
+  const t = T();
+  const c = window.U;
+  const e = await errOf(() => pub(c));
+  t('P tries again: 409 changed (Q\'s version went online first)', e && e.code === 'changed', e);
+  const before = await liveCard();
+  const info = await pub(c, { force: true });
+  const card = (await mockState()).cards[0];
+  const renamedTo = info.renamed && info.renamed[yid];
+  t('P replaces it: its photo gets a fresh id (Q\'s ' + yid + ' was online), so no name ever shows two pictures', info.rev === 4 && renamedTo &&
+    card.files['photos/' + renamedTo + '-800.jpg'].sha256 === (await sha(await c.m.get('photo:' + renamedTo + ':s'))) &&
+    before.files['photos/' + yid + '-800.jpg'] === ysha && !card.files['photos/' + yid + '-800.jpg'], { renamed: info.renamed, files: Object.keys(card.files) });
+  return t.out;
+}
+
+/* A separate card address (CARD_BASE_URL on the real server; knob cardBase here): the card's pages live on
+   http://localhost:<port>, the builder stays on 127.0.0.1. The builder (CSP 'self') must get every file it needs
+   from its own address, and the "is it gone?" check after a DELETE 404 must work there. */
+
+async function splitA() {
+  const t = T();
+  await mock({ reset: true, cardBase: 'http://localhost:' + location.port });
+  await deleteDb();
+  const c = await newCard({ photos: [{ w: 1200, h: 1600, hue: 10, lastModified: 91 }, { w: 1600, h: 1200, hue: 120, lastModified: 92 }], song: true });
+  const info = await pub(c);
+  const cards = 'http://localhost:' + location.port;
+  t('publish: the card\'s links are on the card address, the private link stays on the builder', info.url === cards + '/c/' + info.slug + '/' &&
+    info.sendUrl === info.url + 'send.html' && info.editUrl === location.origin + '/?edit=' + info.slug + '#key=' + info.editKey && info.rev === 1, info);
+  const shas = {};
+  for (const k of c.m.keys()) shas[k] = await sha(await c.m.get(k));
+  window.SA = c;
+  return { out: t.out, slug: info.slug, editKey: info.editKey, ids: c.ids, mid: c.st.music.id, shas };
+}
+
+async function splitB({ slug, editKey, ids, mid, shas }) {
+  const t = T();
+  await deleteDb();
+  const store = await DEV.store.openStore({ registry: REG });
+  await mock({ clearLog: true });
+  const r = await DEV.api.openPublishedCard({ store, slug, editKey, registry: REG });
+  const { state: st, media: m } = await store.loadCard(r.cardId);
+  const local = await Promise.all(ids.map(async (id) => m.isLocal('photo:' + id + ':s') && (await sha(await m.get('photo:' + id + ':s'))) === shas['photo:' + id + ':s']));
+  t('opening the private link downloads every -800.jpg from the builder\'s own address', eq(r.dropped, { photos: 0, music: false }) && local.every(Boolean) &&
+    st.photos.length === ids.length, { dropped: r.dropped, local });
+  t('… the -1600.jpg and song entries point there too (same origin, as the CSP needs)', ids.every((id) => m.url('photo:' + id + ':l') === location.origin + '/c/' + slug + '/photos/' + id + '-1600.jpg') &&
+    m.url('music:' + mid) === location.origin + '/c/' + slug + '/music/' + mid + '.mp3');
+  const img = new Image();
+  img.src = m.url('photo:' + ids[1] + ':l');
+  await img.decode();
+  const audio = new Audio();
+  audio.preload = 'metadata';
+  const loaded = new Promise((res) => {
+    audio.addEventListener('loadedmetadata', () => res(true), { once: true });
+    audio.addEventListener('error', () => res(false), { once: true });
+    setTimeout(() => res(false), 8000);
+  });
+  audio.src = m.url('music:' + mid);
+  const songOk = await loaded;
+  t('the preview can show the published -1600.jpg and play the published song (img-src / media-src \'self\')', img.naturalWidth === 1600 && songOk && audio.duration > 9,
+    [img.naturalWidth, songOk, audio.duration]);
+  audio.removeAttribute('src');
+  audio.load();
+  const big = await m.get('photo:' + ids[0] + ':l');
+  t('get() of a remote -1600.jpg downloads it from the builder address', big && (await sha(big)) === shas['photo:' + ids[0] + ':l'] && m.isLocal('photo:' + ids[0] + ':l'));
+  const log = (await mockState()).log.filter((x) => x.path.startsWith('/c/'));
+  t('every one of those requests was answered on the builder address (200/206, never a redirect)', log.length >= ids.length + 2 &&
+    log.every((x) => x.host === location.host && (x.status === 200 || x.status === 206)), log.map((x) => x.host + ' ' + x.path + ' ' + x.status));
+  await mock({ clearLog: true });
+  await DEV.api.deleteCard({ store, cardId: r.cardId });
+  t('phone B (current key) removes the card: DELETE 204, its link is forgotten', (await store.loadPublishInfo(r.cardId)) === null &&
+    (await mockState()).cards.length === 0);
+  return t.out;
+}
+
+async function splitAAfterDelete() {
+  const t = T();
+  const c = window.SA;
+  const slug = (await c.store.loadPublishInfo(c.id)).slug;
+  await mock({ clearLog: true });
+  const e = await errOf(() => DEV.api.deleteCard({ store: c.store, cardId: c.id }));
+  const log = (await mockState()).log.map((x) => x.method + ' ' + x.host + ' ' + x.path + ' ' + x.status);
+  t('phone A removes it afterwards: DELETE 404, then HEAD c/<slug>/template.css on the builder address → 404 → done (no redirect, no CSP block)', e === null &&
+    (await c.store.loadPublishInfo(c.id)) === null && eq(log, ['DELETE ' + location.host + ' /api/cards/' + slug + ' 404', 'HEAD ' + location.host + ' /c/' + slug + '/template.css 404']), { e, log });
+
+  // switched off by the service while this phone's key is outdated → DELETE 404, template.css 410 → treated as gone
+  const c2 = await newCard({ photos: [{ w: 900, h: 1200, hue: 30, lastModified: 93 }] });
+  const first = await pub(c2);
+  const rot = await DEV.api.rotateKey({ store: c2.store, cardId: c2.id });
+  const oldPhone = await DEV.store.openStore({ registry: REG });
+  const oldId = await oldPhone.createCard(c2.st);
+  await oldPhone.savePublishInfo(oldId, { ...first });
+  await mock({ disableCard: first.slug, clearLog: true });
+  const e2 = await errOf(() => DEV.api.deleteCard({ store: oldPhone, cardId: oldId }));
+  const log2 = (await mockState()).log.map((x) => x.method + ' ' + x.path.replace(first.slug, 'S') + ' ' + x.status);
+  t('a card switched off by the service, removed with an outdated key: DELETE 404, template.css 410 → treated as gone', e2 === null &&
+    (await oldPhone.loadPublishInfo(oldId)) === null && eq(log2, ['DELETE /api/cards/S 404', 'HEAD /c/S/template.css 410']), { e2, log2 });
+  const latest = await errOf(() => DEV.api.checkLatest({ slug: rot.slug, editKey: rot.editKey }));
+  await DEV.api.deleteCard({ store: c2.store, cardId: c2.id });
+  t('… the holder of the current key gets 410 gone from the API but can still remove it (DELETE 204)', latest && latest.status === 410 && latest.code === 'gone' &&
+    (await c2.store.loadPublishInfo(c2.id)) === null && (await mockState()).cards.length === 0, latest);
+  await oldPhone.removeCard(oldId);
+
+  // expired (knob expireCard: past its date, files already removed by the cleanup) → the same answers
+  const c3 = await newCard({ photos: [{ w: 900, h: 1200, hue: 50, lastModified: 94 }] });
+  const first3 = await pub(c3);
+  await DEV.api.rotateKey({ store: c3.store, cardId: c3.id });
+  const oldId3 = await oldPhone.createCard(c3.st);
+  await oldPhone.savePublishInfo(oldId3, { ...first3 });
+  await mock({ expireCard: first3.slug, clearLog: true });
+  const page3 = await fetch('/c/' + first3.slug + '/photos/' + c3.ids[0] + '-800.jpg');
+  const e3 = await errOf(() => DEV.api.deleteCard({ store: oldPhone, cardId: oldId3 }));
+  const log3 = (await mockState()).log.map((x) => x.method + ' ' + x.path.replace(first3.slug, 'S') + ' ' + x.status);
+  const key3 = (await c3.store.loadPublishInfo(c3.id)).editKey;
+  const latest3 = await errOf(() => DEV.api.checkLatest({ slug: first3.slug, editKey: key3 }));
+  await DEV.api.deleteCard({ store: c3.store, cardId: c3.id });
+  t('an expired card: its photos answer 410; an outdated key\'s DELETE 404 + template.css 410 → gone; the current key gets 410, then DELETE 204',
+    page3.status === 410 && e3 === null && eq(log3.slice(-2), ['DELETE /api/cards/S 404', 'HEAD /c/S/template.css 410']) && latest3 && latest3.code === 'gone' &&
+    (await c3.store.loadPublishInfo(c3.id)) === null && (await mockState()).cards.length === 0, { page: page3.status, log3, latest3 });
+  await oldPhone.removeCard(oldId3);
+  await mock({ reset: true });
   return t.out;
 }
 
@@ -1580,6 +2026,31 @@ async function parseLinkGroup() {
   const t0 = performance.now();
   t('a huge paste is handled quickly', P('x'.repeat(1000000) + ' https://a.example/?edit=s1#key=' + k) === null && performance.now() - t0 < 500);
   return t.out;
+}
+
+// Node side, while the split-address card is live: what the builder address and the card address answer
+async function splitNodeChecks(sa) {
+  const out = [];
+  const t = (name, ok, detail) => out.push([name, !!ok, ok ? '' : typeof detail === 'string' ? detail : JSON.stringify(detail)]);
+  const cards = 'http://localhost:' + (PORT + 1);
+  const base = '/c/' + sa.slug;
+  const elsewhere = [base + '/?to=Sharma%20Family', base + '/index.html', base + '/send.html?to=A', base, base + '/README.md', base + '/config.js',
+    base + '/card.css', base + '/card.js', base + '/send.js', base + '/ornaments/mandala-ink.svg', base + '/og.jpg?v=1'];
+  const pages = await Promise.all(elsewhere.map(async (p) => [p, await req('GET', MOCK + p)]));
+  t('on the builder address the card\'s pages, config.js, scripts, og.jpg and unknown names answer 308 to the card address, query kept',
+    pages.every(([p, r]) => r.status === 308 && r.headers.location === cards + p && r.headers['content-security-policy'] === CARD_CSP),
+    pages.map(([p, r]) => [p, r.status, r.headers.location]));
+  const names = ['template.css', 'photos/' + sa.ids[0] + '-800.jpg', 'photos/' + sa.ids[1] + '-1600.jpg', 'music/' + sa.mid + '.mp3'];
+  const files = await Promise.all(names.map((n) => req('GET', MOCK + base + '/' + n)));
+  const head = await req('HEAD', MOCK + base + '/template.css');
+  t('… only what the builder loads itself is served there (200): the photos, the song and template.css (HEAD too)', files.every((r) => r.status === 200) &&
+    head.status === 200, files.map((r, i) => names[i] + ' ' + r.status));
+  const onCards = (p, method = 'GET') => req(method, MOCK + p, { headers: { Host: 'localhost:' + (PORT + 1) } });
+  const page = await onCards(base + '/?to=Sharma%20Family');
+  const others = await Promise.all(['/tests/core-device.html', '/builder/api.js', '/api/health', '/'].map((p) => onCards(p)));
+  t('the card address shows the card and answers nothing outside /c/', page.status === 200 && /text\/html/.test(page.headers['content-type']) &&
+    others.every((r) => r.status === 404), [page.status, others.map((r) => r.status)]);
+  return out;
 }
 
 /* ------------------------------------------------------------------ runner */
@@ -1742,6 +2213,50 @@ async function freshPage(browser, base, errors, label) {
     await group('two phones: A afterwards', () => A.page.evaluate(phoneAAfterDelete));
     await A.ctx.close();
     await B.ctx.close();
+
+    const P = await freshPage(browser, MOCK, errors, 'phone P');
+    const Q = await freshPage(browser, MOCK, errors, 'phone Q');
+    let q1 = null;
+    await group('same new ids on two phones: P publishes, Q opens, adds and saves', async () => {
+      const p1 = await P.page.evaluate(collideP1);
+      q1 = await Q.page.evaluate(collideQ, p1);
+      return q1.out;
+    });
+    await group('same new ids on two phones: P replaces it with its own version', () => P.page.evaluate(collideP2, q1));
+    await group('same new ids on two phones: Q loads the latest', () => Q.page.evaluate(collideQLatest, q1));
+    let u1 = null;
+    let d1 = null;
+    await group('another phone\'s unfinished upload: Q\'s save stops after its uploads', async () => {
+      const p1 = await P.page.evaluate(unfinishedP1);
+      u1 = await Q.page.evaluate(unfinishedQ, p1);
+      return u1.out;
+    });
+    await group('another phone\'s unfinished upload: P saves the same id normally', () => P.page.evaluate(unfinishedP2, u1));
+    await group('both saves stop half-way: Q, then P', async () => {
+      d1 = await Q.page.evaluate(doubleQ1);
+      return d1.out.concat(await P.page.evaluate(doubleP, d1));
+    });
+    await group('both saves stop half-way: Q tries again first', () => Q.page.evaluate(doubleQ2, d1));
+    await group('both saves stop half-way: then P', () => P.page.evaluate(doubleP3, d1));
+    await P.ctx.close();
+    await Q.ctx.close();
+
+    const SA = await freshPage(browser, MOCK, errors, 'split A');
+    const SB = await freshPage(browser, MOCK, errors, 'split B');
+    let sa = null;
+    try {
+      await group('separate card address: A publishes', async () => {
+        sa = await SA.page.evaluate(splitA);
+        return sa.out;
+      });
+      await group('separate card address: what each address answers (Node)', () => splitNodeChecks(sa));
+      await group('separate card address: B opens the private link, previews, removes the card', () => SB.page.evaluate(splitB, sa));
+      await group('separate card address: A afterwards; a switched-off card', () => SA.page.evaluate(splitAAfterDelete));
+    } finally {
+      await req('POST', MOCK + '/__mock/reset');
+    }
+    await SA.ctx.close();
+    await SB.ctx.close();
 
     ({ ctx, page } = await freshPage(browser, NESTED + '/card-maker', errors, 'app at /card-maker/'));
     await group('app at /card-maker/', () => page.evaluate(nestedGroup));
