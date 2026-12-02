@@ -1,0 +1,139 @@
+@import url("https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,500;1,400;1,500&family=Parisienne&display=swap");
+/* =====================================================================
+   Wedding Card Maker — design "Rose Blush" (templates/rose.css)
+   Blush pink, deep rose and champagne gold: floret doors, a lotus-petal
+   arch, a rose-and-jasmine garland, Parisienne script with Lora.
+   Token overrides of engine/card.css first; every other rule is scoped to
+   .wcm-card (the card page). The send page (body.wcm-send) only picks up
+   the tokens and the fonts.
+   ===================================================================== */
+:root {
+  /* dark tones as "r, g, b" — deep rose */
+  --d975: 26, 6, 16;
+  --d950: 44, 12, 28;
+  --d940: 50, 14, 32;
+  --d925: 56, 16, 36;
+  --d900: 64, 19, 42;
+  --d850: 80, 24, 52;
+  --d840: 76, 23, 50;
+  --d800: 88, 28, 58;
+  --d750: 102, 34, 68;
+  --door: 108, 36, 72;
+  --d700: 120, 40, 80;
+  --d600: 150, 58, 100;
+  --glow: 186, 92, 128;
+  --shade: 20, 4, 12;
+
+  --gold: #c9a04e;
+  --gold-l: #ecd5a3;
+  --gold-xl: #f8ebcb;
+  --gold-d: #85602a;
+
+  --ivory: #fdf6f4;
+  --cream: #f9ebe6;
+  --sand: #f6e2dd;            /* blush */
+  --quote-plain: #efd2d0;     /* dusty rose */
+  --marigold: #ee9fb4;
+
+  --ink: #3a1f2b;
+  --ink-soft: #6b4553;
+
+  --f-script: 'Parisienne', 'Pinyon Script', 'Snell Roundhand', cursive;
+  --f-serif: 'Lora', 'Cormorant Garamond', Georgia, 'Times New Roman', serif;
+
+  /* lotus-petal arch — mask and outline always change together */
+  --arch-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 150' preserveAspectRatio='none'%3E%3Cpath d='M0,150 V64 C0,40 26,24 50,0 C74,24 100,40 100,64 V150 Z'/%3E%3C/svg%3E");
+  --arch-path: "M0,150 V64 C0,40 26,24 50,0 C74,24 100,40 100,64 V150 Z";
+}
+
+/* ---------- type: Parisienne and Lora run larger than the base fonts ---------- */
+.wcm-card { font-size: 17.5px; }
+.wcm-card .lead { font-size: 19px; line-height: 1.65; }
+.wcm-card .lead--sm { font-size: 17.5px; }
+.wcm-card .person__parents { font-size: 15.5px; }
+.wcm-card .event__note { font-size: 16.5px; }
+.wcm-card .event__row { font-size: 16px; }
+.wcm-card .venue__addr { font-size: 18px; }
+.wcm-card .hero__city { font-size: 16.5px; }
+.wcm-card .bigdate__when { font-size: 19px; }
+.wcm-card .quote__text { font-size: clamp(22px, 5.6vw, 34px); line-height: 1.4; }
+.wcm-card .title { font-size: clamp(42px, 12vw, 72px); }
+.wcm-card .title--sm { font-size: clamp(36px, 10vw, 64px); }
+.wcm-card .hero__names { font-size: clamp(64px, 19vw, 104px); }
+.wcm-card .person__name { font-size: clamp(38px, 10.5vw, 52px); }
+.wcm-card .event__name { font-size: 38px; }
+.wcm-card .closing__names { font-size: clamp(42px, 12vw, 68px); }
+.wcm-card .gate__names { font-size: clamp(40px, 11.5vw, 56px); }
+.wcm-card .gate__mono { font-size: 52px; }
+.wcm-card .chapter__title { font-size: 23px; }
+@media (min-width: 700px) {
+  .wcm-card { font-size: 18px; }
+  .wcm-card .lead { font-size: 20px; }
+  .wcm-card .event__name { font-size: 46px; }
+}
+@media (max-height: 620px) and (max-width: 699px) {
+  .wcm-card .hero__names { font-size: clamp(54px, 16vw, 74px); }
+  .wcm-card .gate__mono { font-size: 44px; }
+}
+@media (min-width: 900px) {
+  .wcm-card .gate__names { font-size: 72px; }
+  .wcm-card .gate__mono { font-size: 60px; }
+  .wcm-card .hero__names { font-size: clamp(84px, 8.4vw, 132px); }
+}
+
+/* ---------- cover: floret doors ---------- */
+.wcm-card .gate__door {
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='44' height='44' viewBox='0 0 44 44'%3E%3Cdefs%3E%3Cg id='f'%3E%3Cellipse cy='-5' rx='2.4' ry='4.6' transform='rotate(0)'/%3E%3Cellipse cy='-5' rx='2.4' ry='4.6' transform='rotate(60)'/%3E%3Cellipse cy='-5' rx='2.4' ry='4.6' transform='rotate(120)'/%3E%3Cellipse cy='-5' rx='2.4' ry='4.6' transform='rotate(180)'/%3E%3Cellipse cy='-5' rx='2.4' ry='4.6' transform='rotate(240)'/%3E%3Cellipse cy='-5' rx='2.4' ry='4.6' transform='rotate(300)'/%3E%3Ccircle r='1.4'/%3E%3C/g%3E%3C/defs%3E%3Cg fill='none' stroke='%23ecd5a3' stroke-opacity='.15' stroke-width='.9'%3E%3Cuse href='%23f' x='22' y='22'/%3E%3Cuse href='%23f'/%3E%3Cuse href='%23f' x='44'/%3E%3Cuse href='%23f' y='44'/%3E%3Cuse href='%23f' x='44' y='44'/%3E%3C/g%3E%3C/svg%3E") 0 0 / 44px 44px,
+    radial-gradient(130% 55% at var(--seam, 50%) 0, rgba(var(--glow), .28), transparent 70%),
+    linear-gradient(180deg, rgb(var(--door)) 0%, rgb(var(--d850)) 45%, rgb(var(--d940)) 100%);
+}
+.wcm-card .gate__door--l { --seam: 100%; background-position: 100% 0, 0 0, 0 0; }
+.wcm-card .gate__door--r { --seam: 0%; background-position: 0 0, 0 0, 0 0; }
+.wcm-card .gate__seal { background: radial-gradient(circle at 50% 30%, rgb(var(--d600)) 0%, rgb(var(--d800)) 62%, rgb(var(--d900)) 100%); }
+
+/* ---------- garland: roses and jasmine instead of marigolds ---------- */
+.wcm-card .toran::before {
+  background: radial-gradient(circle at 50% 35%, #ffe3ea 0 2px, #f3a3b8 2.5px 5px, #d9668a 5.5px 7px, transparent 7.5px) 0 -4px / 15px 15px repeat-x;
+}
+.wcm-card .mg { background: radial-gradient(circle at 50% 42%, #ffe6ec 0 12%, #f6aec2 13% 36%, #e7809f 37% 62%, #c95479 63% 100%); }
+.wcm-card .mg--y { background: radial-gradient(circle at 50% 42%, #fff4f6 0 12%, #fbd0dc 13% 36%, #f2a7bc 37% 62%, #de7f9b 63% 100%); }
+.wcm-card .mg--w { background: radial-gradient(circle at 50% 40%, #ffffff 0 30%, #f7ecee 60%, #e3cdd3 100%); }
+
+/* ---------- cover: the small lines stay readable over the patterned doors ---------- */
+.wcm-card .gate__mandala { opacity: .2; }
+.wcm-card .gate__shubh { color: var(--gold-xl); }
+.wcm-card .gate__guest-label { color: var(--gold-l); }
+.wcm-card .gate__hint { color: rgba(245, 234, 212, .9); }
+
+/* ---------- hero lines over the photo (phones): a dark backing that follows the text block,
+   however many lines the names take, so the small lines stay readable on a bright photo ---------- */
+.wcm-card .hero__content::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 0;
+  right: 0;
+  top: -90px;
+  bottom: 0;
+  background: linear-gradient(to bottom, rgba(var(--d950), 0) 0, rgba(var(--d950), .7) 90px, rgba(var(--d950), .82) 170px, rgba(var(--d950), .9) 100%);
+  pointer-events: none;
+}
+@media (min-width: 900px) {
+  .wcm-card .hero__content::before { display: none; }
+}
+.wcm-card .hero__eyebrow,
+.wcm-card .hero__date,
+.wcm-card .hero__city { text-shadow: 0 1px 12px rgba(var(--shade), .85); }
+
+/* ---------- the blessing over a photo sits on a frosted plaque, readable on any photo ---------- */
+.wcm-card .quote__shade { background: linear-gradient(to bottom, rgba(253, 246, 244, .45) 0%, rgba(253, 246, 244, 0) 36%); }
+.wcm-card .quote:not(.quote--plain) .quote__text {
+  padding: 24px 22px 26px;
+  border-radius: 26px;
+  background: rgba(253, 246, 244, .88);
+  box-shadow: 0 0 0 1px rgba(201, 162, 75, .75), 0 0 0 5px rgba(253, 246, 244, .2), 0 20px 46px rgba(var(--shade), .32);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.wcm-card .quote:not(.quote--plain) .quote__mark { margin-top: 10px; }

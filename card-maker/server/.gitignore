@@ -1,0 +1,10 @@
+# card data of local test runs (real card data lives outside the app folder, see README)
+data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+server-secret
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/

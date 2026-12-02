@@ -1,0 +1,112 @@
+@import url("https://fonts.googleapis.com/css2?family=Alex+Brush&display=swap");
+/* =====================================================================
+   Wedding Card Maker — design "Peacock Teal" (templates/peacock.css)
+   Peacock teal and gold: feather-scale doors, an onion-dome arch,
+   wave-edged sections and Alex Brush script with Cormorant Garamond.
+   Token overrides of engine/card.css first; every other rule is scoped to
+   .wcm-card (the card page). The send page (body.wcm-send) only picks up
+   the tokens and the fonts.
+   ===================================================================== */
+:root {
+  /* dark tones as "r, g, b" — peacock teal */
+  --d975: 1, 16, 20;
+  --d950: 3, 28, 34;
+  --d940: 3, 32, 39;
+  --d925: 4, 36, 44;
+  --d900: 5, 42, 52;
+  --d850: 6, 54, 66;
+  --d840: 6, 51, 62;
+  --d800: 7, 60, 74;
+  --d750: 8, 70, 86;
+  --door: 9, 74, 90;
+  --d700: 10, 80, 96;
+  --d600: 16, 108, 124;
+  --glow: 30, 140, 150;
+  --shade: 0, 10, 14;
+
+  --gold: #c9a24b;
+  --gold-l: #e9d398;
+  --gold-xl: #f6e8bb;
+  --gold-d: #7a5d1f;
+
+  --ivory: #fbf8ef;
+  --cream: #f1ece0;
+  --sand: #e2eee8;            /* pale teal */
+  --quote-plain: #cde5e1;     /* pale aqua */
+  --marigold: #3fae9f;
+
+  --ink: #14292d;
+  --ink-soft: #3e585c;
+
+  --f-script: 'Alex Brush', 'Pinyon Script', 'Snell Roundhand', cursive;
+
+  /* onion-dome arch — mask and outline always change together */
+  --arch-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 150' preserveAspectRatio='none'%3E%3Cpath d='M5,150 V72 C5,63 0,57 0,47 C0,27 33,17 50,0 C67,17 100,27 100,47 C100,57 95,63 95,72 V150 Z'/%3E%3C/svg%3E");
+  --arch-path: "M5,150 V72 C5,63 0,57 0,47 C0,27 33,17 50,0 C67,17 100,27 100,47 C100,57 95,63 95,72 V150 Z";
+}
+
+.wcm-card .title { font-size: clamp(46px, 13.4vw, 80px); }
+.wcm-card .title--sm { font-size: clamp(38px, 10.6vw, 72px); }
+
+/* ---------- cover: peacock-feather scales ---------- */
+.wcm-card .gate__door {
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='24' viewBox='0 0 32 24'%3E%3Cg fill='none' stroke='%23e9d398' stroke-opacity='.14' stroke-width='1'%3E%3Cpath d='M0 24a16 16 0 0 1 32 0'/%3E%3Cpath d='M-16 12a16 16 0 0 1 32 0M16 12a16 16 0 0 1 32 0'/%3E%3C/g%3E%3Cg fill='%237fd6c8' fill-opacity='.16'%3E%3Cellipse cx='16' cy='17' rx='3.2' ry='4'/%3E%3Cellipse cx='0' cy='5' rx='3.2' ry='4'/%3E%3Cellipse cx='32' cy='5' rx='3.2' ry='4'/%3E%3C/g%3E%3Cg fill='%23e9d398' fill-opacity='.22'%3E%3Ccircle cx='16' cy='17.5' r='1.3'/%3E%3Ccircle cx='0' cy='5.5' r='1.3'/%3E%3Ccircle cx='32' cy='5.5' r='1.3'/%3E%3C/g%3E%3C/svg%3E") 0 0 / 32px 24px,
+    radial-gradient(130% 55% at var(--seam, 50%) 0, rgba(var(--glow), .28), transparent 70%),
+    linear-gradient(180deg, rgb(var(--door)) 0%, rgb(var(--d850)) 45%, rgb(var(--d940)) 100%);
+}
+.wcm-card .gate__door--l { --seam: 100%; background-position: 100% 0, 0 0, 0 0; }
+.wcm-card .gate__door--r { --seam: 0%; background-position: 0 0, 0 0, 0 0; }
+.wcm-card .gate__seal { background: radial-gradient(circle at 50% 30%, rgb(var(--d600)) 0%, rgb(var(--d800)) 62%, rgb(var(--d900)) 100%); }
+
+/* ---------- section edges: gentle waves ---------- */
+.wcm-card .section::after,
+.wcm-card .hero::after,
+.wcm-card .quote::after {
+  background: var(--next, transparent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='16' viewBox='0 0 48 16'%3E%3Cpath d='M0,16 V8 C6,8 6,3 12,3 S18,8 24,8 S30,13 36,13 S42,8 48,8 V16 Z'/%3E%3C/svg%3E") 50% 100% / 48px 16px repeat-x;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='16' viewBox='0 0 48 16'%3E%3Cpath d='M0,16 V8 C6,8 6,3 12,3 S18,8 24,8 S30,13 36,13 S42,8 48,8 V16 Z'/%3E%3C/svg%3E") 50% 100% / 48px 16px repeat-x;
+}
+.wcm-card .quote::before {
+  background: var(--prev, transparent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='16' viewBox='0 0 48 16'%3E%3Cpath d='M0,0 V8 C6,8 6,13 12,13 S18,8 24,8 S30,3 36,3 S42,8 48,8 V0 Z'/%3E%3C/svg%3E") 50% 0 / 48px 16px repeat-x;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='16' viewBox='0 0 48 16'%3E%3Cpath d='M0,0 V8 C6,8 6,13 12,13 S18,8 24,8 S30,3 36,3 S42,8 48,8 V0 Z'/%3E%3C/svg%3E") 50% 0 / 48px 16px repeat-x;
+}
+
+/* ---------- cover: the small lines stay readable over the patterned doors ---------- */
+.wcm-card .gate__mandala { opacity: .2; }
+.wcm-card .gate__shubh { color: var(--gold-xl); }
+.wcm-card .gate__guest-label { color: var(--gold-l); }
+.wcm-card .gate__hint { color: rgba(245, 234, 212, .9); }
+
+/* ---------- hero lines over the photo (phones): a dark backing that follows the text block,
+   however many lines the names take, so the small lines stay readable on a bright photo ---------- */
+.wcm-card .hero__content::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 0;
+  right: 0;
+  top: -90px;
+  bottom: 0;
+  background: linear-gradient(to bottom, rgba(var(--d950), 0) 0, rgba(var(--d950), .7) 90px, rgba(var(--d950), .82) 170px, rgba(var(--d950), .9) 100%);
+  pointer-events: none;
+}
+@media (min-width: 900px) {
+  .wcm-card .hero__content::before { display: none; }
+}
+.wcm-card .hero__eyebrow,
+.wcm-card .hero__date,
+.wcm-card .hero__city { text-shadow: 0 1px 12px rgba(var(--shade), .85); }
+
+/* ---------- the blessing over a photo sits on a frosted plaque, readable on any photo ---------- */
+.wcm-card .quote__shade { background: linear-gradient(to bottom, rgba(251, 248, 239, .45) 0%, rgba(251, 248, 239, 0) 36%); }
+.wcm-card .quote:not(.quote--plain) .quote__text {
+  padding: 24px 22px 26px;
+  border-radius: 26px;
+  background: rgba(251, 248, 239, .88);
+  box-shadow: 0 0 0 1px rgba(201, 162, 75, .75), 0 0 0 5px rgba(251, 248, 239, .2), 0 20px 46px rgba(var(--shade), .32);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.wcm-card .quote:not(.quote--plain) .quote__mark { margin-top: 10px; }

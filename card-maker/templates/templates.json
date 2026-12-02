@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "default": "royal",
+  "templates": [
+    {
+      "id": "royal",
+      "name": "Royal Maroon",
+      "description": "Deep maroon and gold — the classic look",
+      "themeColor": "#4E1016",
+      "ink": "#8A2A24",
+      "thumb": "thumbs/royal.jpg",
+      "effects": { "petals": true, "toran": true, "sparkles": true },
+      "petals": [["#ffe08a", "#f5a81c"], ["#ffc247", "#e8730c"], ["#ffd257", "#f08c12"], ["#ff9d7a", "#c9382f"], ["#fff3d2", "#efcf8c"]]
+    },
+    {
+      "id": "midnight",
+      "name": "Midnight Gold",
+      "description": "Midnight blue and gold under a sky of stars",
+      "themeColor": "#14214A",
+      "ink": "#2A3F80",
+      "thumb": "thumbs/midnight.jpg",
+      "effects": { "petals": true, "toran": false, "sparkles": true },
+      "petals": [["#fff6dc", "#e6c77e"], ["#ffe9b0", "#c9a24b"], ["#ffffff", "#d8d0bd"], ["#e8eeff", "#9fb2e6"]]
+    },
+    {
+      "id": "emerald",
+      "name": "Mughal Emerald",
+      "description": "Emerald and gold with jali doors and a Mughal arch",
+      "themeColor": "#0B3C2D",
+      "ink": "#1F6A4C",
+      "thumb": "thumbs/emerald.jpg",
+      "effects": { "petals": true, "toran": true, "sparkles": true },
+      "petals": [["#ffd6df", "#d94f70"], ["#ffe08a", "#f5a81c"], ["#fff3d2", "#efcf8c"], ["#ffc2cf", "#b8325a"]]
+    },
+    {
+      "id": "rose",
+      "name": "Rose Blush",
+      "description": "Soft blush and deep rose with a rose-and-jasmine garland",
+      "themeColor": "#581C3A",
+      "ink": "#B04A6C",
+      "thumb": "thumbs/rose.jpg",
+      "effects": { "petals": true, "toran": true, "sparkles": true },
+      "petals": [["#ffe4ea", "#f29bb2"], ["#ffd0dc", "#d65b80"], ["#fff1f4", "#f3b9c8"], ["#fde3d3", "#e9a384"], ["#fff6e0", "#efd08f"]]
+    },
+    {
+      "id": "marigold",
+      "name": "Haldi Marigold",
+      "description": "Turmeric yellow and marigold — bright and festive",
+      "themeColor": "#783203",
+      "ink": "#C26A12",
+      "thumb": "thumbs/marigold.jpg",
+      "effects": { "petals": true, "toran": true, "sparkles": true },
+      "petals": [["#ffe08a", "#f5a81c"], ["#ffc247", "#e8730c"], ["#ffd257", "#f08c12"], ["#fff3b0", "#f2c12e"], ["#ffb38a", "#e0552c"]]
+    },
+    {
+      "id": "peacock",
+      "name": "Peacock Teal",
+      "description": "Peacock teal and gold with feather-scale doors",
+      "themeColor": "#073C4A",
+      "ink": "#1B7A78",
+      "thumb": "thumbs/peacock.jpg",
+      "effects": { "petals": true, "toran": true, "sparkles": true },
+      "petals": [["#c8f0e8", "#2a9d8f"], ["#bfe3ff", "#2b6cb0"], ["#ffe08a", "#c9a24b"], ["#e6d3ff", "#7b4bb7"]]
+    }
+  ]
+}
