@@ -46,6 +46,12 @@ export const S = {
     lastBackupNever: 'Last backup: never',
     lastBackup: (when) => 'Last backup: ' + when,
     saveFailedToast: 'Your card could not be saved on this phone. Please save a backup copy.',
+    // the same card open in two tabs or windows
+    conflict: 'Not saved — this card was changed in another tab',
+    otherTab: 'This card was also changed in another tab or window. Which version should be kept?',
+    useOther: 'Show the other version',
+    keepMine: 'Keep the one on this screen',
+    reloadedOther: 'This card was changed in another tab — you now see the newest version.',
   },
 
   save: {
@@ -102,6 +108,8 @@ export const S = {
     tooLong: (max) => 'Too long — please use at most ' + max + ' letters.',
     count: (n, max) => n + ' / ' + max,
     dismiss: 'Dismiss',
+    undoAll: 'Undo all',
+    removedMany: (n) => n + ' things removed.',
   },
 
   time: {
@@ -112,6 +120,8 @@ export const S = {
     days: (n) => n + ' days ago',
     on: (date) => 'on ' + date,
     never: 'never',
+    monthsShort: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+    weekdaysShort: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
   },
 
   home: {
@@ -121,16 +131,17 @@ export const S = {
     ready: 'Names, the wedding date and place, photos, and a song if you like — about 10 minutes.',
     readyLabel: 'What to have ready:',
     loading: 'Loading your cards…',
-    empty: 'No cards yet. Make your first card — it only takes a few minutes.',
+    empty: 'No cards yet. Make your first card — it takes about 10 minutes.',
     listTitle: 'Cards on this phone',
     edited: (when) => 'Last edited ' + when,
     hasLink: 'Has a link',
-    openNow: 'Open now',
     open: 'Open',
     continue: 'Continue',
     remove: 'Remove',
     removeLabel: (title) => 'Remove “' + title + '”',
     removed: (title) => '“' + title + '” removed from this phone.',
+    removedMany: (n) => n + ' cards removed from this phone.',
+    kept: (title) => '“' + title + '” is not removed — it stays on this phone.',
     switchNote: (title) => 'This opens a different card. “' + title + '” stays saved on this phone.',
     removeLinkedTitle: 'This card has a link',
     removeLinkedText: 'Removing it from this phone does not remove it from the internet. Without your private link you can no longer change or delete the online card.',
@@ -146,9 +157,8 @@ export const S = {
     otherFromCouple: 'Makes a copy with the names the other way round. You can change anything.',
     otherDone: (title) => 'This is the new card for the other family. “' + title + '” stays saved on this phone.',
     copyFailed: 'This card could not be copied on this phone. Please try again.',
-    current: 'Open now',
+    current: 'This card is open',
     moreTitle: 'Other ways to start',
-    continueTitle: 'Open now',
   },
 
   couple: {
@@ -156,6 +166,7 @@ export const S = {
     intro: 'Who is inviting, and the names that go on the card.',
     senderLegend: 'Who is sending this invitation?',
     senderHint: 'The words on the card change to match.',
+    senderAsk: 'Please tap the family that is sending this card.',
     senderBride: 'Bride’s family',
     senderBrideHint: '“…the wedding of our daughter”',
     senderGroom: 'Groom’s family',
@@ -173,6 +184,8 @@ export const S = {
     fatherHint: 'For example: Rajesh Sharma',
     mother: 'Mother’s name',
     motherHint: 'For example: Sunita Sharma',
+    groomFatherHint: 'For example: Suresh Gupta',
+    groomMotherHint: 'For example: Kavita Gupta',
     parentsToggle: 'Write the parents line myself',
     parentsLine: 'Parents line',
     parentsLineHint: 'For example: Granddaughter of Late Shri R. P. Sharma. Leave empty to use the names above.',
@@ -230,6 +243,7 @@ export const S = {
     mapFillAddress: (t) => 'Address: ' + t,
     mapFill: 'Fill in',
     mapFillNo: 'No thanks',
+    mapMoved: 'That was a map link — it is now in “Map link” below.',
     checkMap: 'Check on map',
     noMapYet: 'No map link yet — guests get a Google Maps search for the venue name.',
     cityToggle: 'Add city',
@@ -247,6 +261,7 @@ export const S = {
     visible: 'This number will be visible to everyone who has the link.',
     rsvpOk: (pretty) => 'Guests will reply to ' + pretty + '.',
     rsvpNone: 'No number — the card will have no RSVP button.',
+    rsvpNotSaved: 'The WhatsApp number in step 2 is not right yet, so it is not on the card. Please check it.',
   },
 
   events: {
@@ -269,6 +284,7 @@ export const S = {
     name: 'Name of the function',
     nameHint: 'For example: Haldi',
     icon: 'Picture',
+    changePicture: 'Change the picture',
     icons: {
       haldi: 'Haldi',
       mehndi: 'Mehndi',
@@ -285,6 +301,7 @@ export const S = {
     time: 'Time',
     timeHint: 'For example: 12 PM onwards',
     timeChips: ['Morning', '12 PM onwards', 'Evening', '7 PM onwards'],
+    timeChosen: (t) => 'Time: ' + t,
     where: 'Where?',
     whereVenue: 'Wedding venue',
     whereHome: 'At home',
@@ -306,6 +323,7 @@ export const S = {
     sameDay: 'Functions move only within the same day. Change the date to move one to another day.',
     remove: (name) => 'Remove “' + name + '”',
     removed: (name) => '“' + name + '” removed.',
+    removedMany: (n) => n + ' functions removed.',
     noDate: 'Date not fixed yet',
   },
 

@@ -21,6 +21,10 @@ const CUSTOM = 'custom';
 const BLESSING_LANG = { ganesha: 'sa', 'ik-onkar': 'pa', bismillah: 'ar', 'jai-jinendra': 'hi' };
 // cards whose blessing is in "Write my own" mode even when the words match a listed blessing
 const customBlessing = new WeakSet();
+// new cards whose family has tapped "Who is sending this invitation?" (a new card starts as the
+// bride's family's — SPEC §5.1 — but nothing is shown as chosen until the family says so, so a
+// groom's father who goes straight to the names is not sending "…our daughter" unawares)
+const senderAnswered = new Set();
 
 const defaultOrder = (sender) => (sender === 'groom' ? 'groom-first' : 'bride-first');
 const words = (s) => cleanText(s).split(/\s+/).filter(Boolean).length;
@@ -41,11 +45,13 @@ export function render(ctx) {
 
 function senderSection(ctx) {
   const { ui, state } = ctx;
+  const cardId = ctx.cardId;
+  const ask = !!ctx.app && typeof ctx.app.isNewCard === 'function' && ctx.app.isNewCard(cardId) && !senderAnswered.has(cardId);
   const group = ui.choices({
     legend: S.couple.senderLegend,
     hint: S.couple.senderHint,
     field: 'sender',
-    value: state.sender,
+    value: ask ? null : state.sender,
     variant: 'cards',
     columns: 3,
     options: [
@@ -53,15 +59,20 @@ function senderSection(ctx) {
       { value: 'groom', label: S.couple.senderGroom, hint: S.couple.senderGroomHint },
       { value: 'couple', label: S.couple.senderCouple, hint: S.couple.senderCoupleHint },
     ],
-    onChange: (value) => ctx.update((s) => {
-      if (s.sender === value) return false;
-      // the name order follows the sender until the family changes it themselves
-      if (s.order === defaultOrder(s.sender)) s.order = defaultOrder(value);
-      s.sender = value;
-      return true;
-    }),
+    onChange: (value) => {
+      senderAnswered.add(cardId);
+      const changed = ctx.update((s) => {
+        if (s.sender === value) return false;
+        // the name order follows the sender until the family changes it themselves
+        if (s.order === defaultOrder(s.sender)) s.order = defaultOrder(value);
+        s.sender = value;
+        return true;
+      });
+      if (!changed && ask) ctx.rerender();         // the stored answer already matched: drop the question
+    },
   });
-  return ui.section({ className: 'card--group', children: group.el });
+  if (ask) ui.showFieldMessage(group.el, S.couple.senderAsk, 'warn');
+  return ui.section({ className: 'card--group' + (ask ? ' card--ask' : ''), children: group.el });
 }
 
 function personSection(ctx, who) {
@@ -97,8 +108,9 @@ function personSection(ctx, who) {
     autocapitalize: 'words', spellcheck: false, enterkeyhint: 'next',
     onInput: (v) => ctx.update((s) => { s[who][key] = v; }, { render: false }),
   });
-  const father = parentField('father', S.couple.father, S.couple.fatherHint);
-  const mother = parentField('mother', S.couple.mother, S.couple.motherHint);
+  // each family gets its own example names, so the two blocks never look like a copy
+  const father = parentField('father', S.couple.father, bride ? S.couple.fatherHint : S.couple.groomFatherHint);
+  const mother = parentField('mother', S.couple.mother, bride ? S.couple.motherHint : S.couple.groomMotherHint);
 
   const shown = h('p', { class: 'shownas', 'aria-live': 'polite' });
   const showLine = (s) => {
@@ -114,7 +126,10 @@ function personSection(ctx, who) {
     field: who + '.parentsLine', max: LIMITS.parentsLine, optional: true,
     onInput: (v) => ctx.update((s) => { s[who].parentsLine = v; }, { render: false }),
   });
-  const own = ui.disclosure({ label: S.couple.parentsToggle, open: !!cleanText(p.parentsLine), content: line.el, icon: 'edit' });
+  const own = ui.disclosure({
+    label: S.couple.parentsToggle, open: !!cleanText(p.parentsLine), content: line.el, icon: 'edit',
+    key: ctx.cardId + '/' + who + '.parentsLine',
+  });
 
   return ui.section({
     title: bride ? S.couple.brideTitle : S.couple.groomTitle,

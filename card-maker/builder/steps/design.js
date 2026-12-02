@@ -45,6 +45,11 @@ function overridden(state, key) {
   return !!state.texts && Object.hasOwn(state.texts, key) && !!cleanText(state.texts[key], true);
 }
 
+// a mouse or trackpad (not a finger): moving the focus into a text field opens no keyboard
+function finePointer() {
+  return typeof matchMedia === 'function' && matchMedia('(pointer: fine)').matches;
+}
+
 function thumbSrc(t) {
   const thumb = typeof t.thumb === 'string' && /^thumbs\/[a-z0-9-]{1,40}\.jpg$/.test(t.thumb) ? t.thumb : 'thumbs/' + t.id + '.jpg';
   return 'templates/' + thumb;
@@ -187,7 +192,9 @@ function wordField(ctx, key) {
     field.clearMessage();
     sync();
     ui.announce(S.design.resetDone);
-    field.input.focus();
+    // "Reset" hides itself; with a mouse the focus goes to the words, but on a touch screen that
+    // would open the keyboard over half the screen
+    if (finePointer()) field.input.focus({ preventScroll: true });
   });
   sync();
   field.el.insertBefore(h('div', { class: 'field__usualrow' }, usualNote, reset), field.el.querySelector('.field__foot'));
@@ -200,10 +207,12 @@ function wordsSection(ctx) {
     label: S.design.moreWords,
     open: MORE_TEXTS.some((k) => overridden(state, k)),
     content: h('div', { class: 'words' }, MORE_TEXTS.map((k) => wordField(ctx, k))),
+    key: ctx.cardId + '/design.more',
   });
   const words = ui.disclosure({
     label: S.design.wordsToggle,
     open: MAIN_TEXTS.some((k) => overridden(state, k)),
+    key: ctx.cardId + '/design.words',
     icon: 'edit',
     content: [
       h('p', { class: 'card__hint' }, S.design.wordsIntro),

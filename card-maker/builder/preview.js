@@ -26,6 +26,8 @@
      load is not given up on (patchy 4G): it still shows when it arrives; "Try again" starts afresh.
    • In-frame "#section" links are turned into plain scrolling, because a fragment navigation
      inside the frame would add a history entry.
+   • Escape pressed inside the card (after a click on it the keys go to the frame) calls the
+     onEscape option, so the sheet around the preview still closes with Escape.
 
    render(config, {cover = false, animate = false, music = false, scrollY, anchor, templateHref, inkSrc})
      anchor: 'invite'|'date'|'events'|'venue'|'moments'|'rsvp' (scroll to that section) or
@@ -63,13 +65,14 @@ function inkOf(registry, id) {
 /**
  * Creates a live preview of the card inside `container`.
  * @param {HTMLElement} container where the preview frame(s) go (sized by CSS)
- * @param {{engineUrl?: string, double?: boolean, registry?: object, title?: string}} [options]
+ * @param {{engineUrl?: string, double?: boolean, registry?: object, title?: string, onEscape?: Function}} [options]
  *   engineUrl: URL of engine/card.html (relative to the page or absolute, same origin);
- *   double: true = double-buffered (desktop); registry: templates.json (for the ink colour)
+ *   double: true = double-buffered (desktop); registry: templates.json (for the ink colour);
+ *   onEscape: called when Escape is pressed inside the card
  * @returns {{render: (config: object, opts?: object) => void, destroy: () => void,
  *            readonly busy: boolean, readonly frontId: number}}
  */
-export function createPreview(container, { engineUrl = 'engine/card.html', double = false, registry = null, title } = {}) {
+export function createPreview(container, { engineUrl = 'engine/card.html', double = false, registry = null, title, onEscape } = {}) {
   const engine = new URL(engineUrl, document.baseURI);
   engine.search = '';
   engine.hash = '';
@@ -202,7 +205,8 @@ export function createPreview(container, { engineUrl = 'engine/card.html', doubl
     j.renderTimer = setTimeout(() => slow(j), RENDER_TIMEOUT_MS);
   }
 
-  // turns the card's "#section" links into scrolling (a fragment navigation would add history)
+  // turns the card's "#section" links into scrolling (a fragment navigation would add history),
+  // and passes Escape on (the builder's own key handling does not see keys inside the frame)
   function tameLinks(el) {
     let doc = null;
     try { doc = el.contentDocument; } catch (e) { doc = null; }
@@ -216,6 +220,13 @@ export function createPreview(container, { engineUrl = 'engine/card.html', doubl
       const target = id ? doc.getElementById(id) : null;
       if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, true);
+    if (typeof onEscape === 'function') {
+      doc.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Escape' || destroyed) return;
+        ev.preventDefault();
+        onEscape();
+      });
+    }
   }
 
   function swap(j) {

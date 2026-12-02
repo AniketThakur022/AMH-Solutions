@@ -6,7 +6,10 @@
 
    UI-2 adds "Open a backup (.zip)" and "Change a card I already published" without editing this
    file: any step module may export `homeActions = [{id, label, hint, icon, order, run(app)}]`
-   (or call app.addHomeAction at run time); they are listed under "Other ways to start". */
+   (or call app.addHomeAction at run time); they are listed under "Other ways to start".
+
+   keepCard(id) cancels a removal that is still waiting on its Undo bar (app.js calls it when a
+   card is opened again, e.g. with the phone's Back right after "Remove"). */
 
 import { h } from '../util.js';
 import { otherFamilyCard, deriveTitle } from '../state.js';
@@ -19,8 +22,22 @@ export const title = S.home.title;
 
 // cards hidden while their Undo bar is showing (per page session)
 const removing = new Set();
+// card id → the Undo handle of its removal, while the bar is showing
+const pendingRemovals = new Map();
 // the list as last read from the store: shown at once when the screen is drawn again, then refreshed
 let lastRows = null;
+
+/**
+ * Cancels the removal of a card whose Undo bar is still showing (as if "Undo" was tapped for it).
+ * @param {string} cardId
+ * @returns {boolean} true when a removal was cancelled
+ */
+export function keepCard(cardId) {
+  const handle = pendingRemovals.get(cardId);
+  if (!handle) return false;
+  handle.undo();
+  return true;
+}
 
 /**
  * Renders "My cards".
@@ -37,7 +54,6 @@ export function render(ctx) {
   });
 
   const list = h('ul', { class: 'cardlist', 'aria-live': 'polite' }, h('li', { class: 'cardlist__loading' }, S.home.loading));
-  const switchNote = h('p', { class: 'home__switch', hidden: true });
   const root = h('div', { class: 'home' },
     h('div', { class: 'home__hero' },
       h('span', { class: 'home__ornament', 'aria-hidden': 'true' }),
@@ -46,40 +62,37 @@ export function render(ctx) {
     h('div', { class: 'home__new' },
       newBtn,
       h('p', { class: 'home__ready' }, h('strong', S.home.readyLabel + ' '), S.home.ready)),
-    ui.section({ title: S.home.listTitle, className: 'home__cards', children: [switchNote, list] }),
+    ui.section({ title: S.home.listTitle, className: 'home__cards', children: list }),
     open ? otherSection(ctx, open) : null,
     moreSection(ctx));
 
-  if (lastRows) paintList(ctx, list, switchNote, lastRows);
-  fillList(ctx, list, switchNote);
+  if (lastRows) paintList(ctx, list, lastRows);
+  fillList(ctx, list);
   return root;
 }
 
-async function fillList(ctx, list, switchNote) {
+async function fillList(ctx, list) {
   let rows = [];
   try { rows = await ctx.store.listCards(); } catch (e) { rows = []; }
   lastRows = rows;
-  paintList(ctx, list, switchNote, rows);
+  paintList(ctx, list, rows);
 }
 
-function paintList(ctx, list, switchNote, all) {
+function paintList(ctx, list, all) {
   const { app } = ctx;
   const rows = all.filter((r) => !removing.has(r.id));
   const open = app.card;
   if (!rows.length) {
-    switchNote.hidden = true;
     list.replaceChildren(h('li', { class: 'cardlist__empty' }, S.home.empty));
     return;
   }
-  const others = rows.filter((r) => !open || r.id !== open.id);
-  switchNote.hidden = !(open && others.length);
-  if (!switchNote.hidden) switchNote.textContent = S.home.switchNote(deriveTitle(open.state));
-  list.replaceChildren(...rows.map((row) => cardRow(ctx, row, !!open && open.id === row.id, list, switchNote)));
+  list.replaceChildren(...rows.map((row) => cardRow(ctx, row, !!open && open.id === row.id, list)));
 }
 
-function cardRow(ctx, row, isOpen, list, switchNote) {
+function cardRow(ctx, row, isOpen, list) {
   const { ui, app } = ctx;
-  const title = isOpen ? deriveTitle(app.card.state) : row.title;
+  const open = app.card;
+  const title = isOpen ? deriveTitle(open.state) : row.title;
   const openBtn = ui.button(isOpen ? S.home.continue : S.home.open, {
     kind: isOpen ? 'primary' : 'secondary', iconEnd: 'next', attrs: { 'data-action': 'open', 'data-card': row.id },
   });
@@ -87,7 +100,9 @@ function cardRow(ctx, row, isOpen, list, switchNote) {
   const removeBtn = ui.button(S.home.remove, {
     kind: 'quiet', icon: 'trash', attrs: { 'data-action': 'remove', 'data-card': row.id, 'aria-label': S.home.removeLabel(title) },
   });
-  removeBtn.addEventListener('click', () => removeCard(ctx, row, title, list, switchNote));
+  removeBtn.addEventListener('click', () => removeCard(ctx, row, title, list));
+  // under the "Open" of another card: switching never deletes the card that is open now
+  const switchNote = open && !isOpen ? h('p', { class: 'cardtile__note' }, S.home.switchNote(deriveTitle(open.state))) : null;
   return h('li', { class: ['cardtile', isOpen ? 'is-open' : ''], 'data-card': row.id },
     h('div', { class: 'cardtile__main' },
       h('p', { class: 'cardtile__title' }, title),
@@ -95,11 +110,15 @@ function cardRow(ctx, row, isOpen, list, switchNote) {
         h('span', S.home.edited(app.relTime(row.updatedAt))),
         row.published ? h('span', { class: 'badge badge--link' }, ui.icon('check', { size: 14 }), S.home.hasLink) : null,
         isOpen ? h('span', { class: 'badge' }, S.home.current) : null)),
-    h('div', { class: 'cardtile__actions' }, openBtn, removeBtn));
+    h('div', { class: 'cardtile__actions' }, openBtn, removeBtn),
+    switchNote);
 }
 
-async function removeCard(ctx, row, title, list, switchNote) {
+async function removeCard(ctx, row, title, list) {
   const { ui, app, store } = ctx;
+  // a shaky double tap: the list moves up at once, and the next card's Remove is under the finger
+  if (!ui.quietTap('remove')) return;
+  if (removing.has(row.id)) return;
   let info = null;
   try { info = await store.loadPublishInfo(row.id); } catch (e) { info = null; }
   const linked = row.published || !!(info && info.slug && !info.pending);
@@ -118,13 +137,17 @@ async function removeCard(ctx, row, title, list, switchNote) {
   const wasOpen = !!app.card && app.card.id === row.id;
   if (wasOpen) await app.closeCard({ forget: false });
   if (app.view === 'home') app.refresh();
-  ui.undoBar({
+  const handle = ui.undoBar({
     message: S.home.removed(title),
+    kind: 'card',
+    many: S.home.removedMany,
     onUndo: () => {
+      pendingRemovals.delete(row.id);
       removing.delete(row.id);
       if (app.view === 'home') app.refresh();
     },
     onCommit: async () => {
+      pendingRemovals.delete(row.id);
       try {
         await store.removeCard(row.id);
         if ((await store.getSetting('currentCard')) === row.id) await store.setSetting('currentCard', undefined);
@@ -134,6 +157,7 @@ async function removeCard(ctx, row, title, list, switchNote) {
       }
     },
   });
+  pendingRemovals.set(row.id, handle);
 }
 
 function otherSection(ctx, open) {

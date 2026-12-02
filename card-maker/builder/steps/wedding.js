@@ -4,7 +4,11 @@
    (SPEC §5.7), city, "Wedding outside India?" (time zone) and the WhatsApp number for replies
    with its country code (SPEC §5.6), "Test this number" and the visibility note.
    Fields (data-field): wedding.date|time|timeText|city|timeZone, venue.name|address|mapUrl,
-   rsvp.code|whatsapp. */
+   rsvp.code|whatsapp.
+   What the family typed but the card cannot use yet (a WhatsApp number with a digit missing,
+   words in the map-link field) is kept as a draft for this page session: it stays in the field
+   with its message when the step is drawn again, and leaving the step with a wrong number says so.
+   A Maps share message pasted into the venue name or address goes to the map link instead. */
 
 import { h, cleanText, clampText } from '../util.js';
 import {
@@ -12,6 +16,29 @@ import {
   TIME_ZONES, PHONE_CODES, LIMITS,
 } from '../state.js';
 import { S } from '../strings.js';
+
+// card id → {rsvp?: string, map?: string}: typed text that is not on the card (yet)
+const drafts = new Map();
+function draftOf(cardId) {
+  if (!drafts.has(cardId)) drafts.set(cardId, {});
+  return drafts.get(cardId);
+}
+
+// the text of a paste that holds a map link (a Maps share message), or '' for any other paste
+function pastedMapText(ev) {
+  const text = ev && ev.clipboardData ? ev.clipboardData.getData('text/plain') : '';
+  if (!text) return '';
+  const { url } = mapLinkFrom(text);
+  return url && isMapUrl(url) ? text : '';
+}
+
+// keeps keyboard focus on a rebuilt row of chips (the chip with the same value, else the first)
+function refocusChip(row, value) {
+  if (value === null) return;
+  const chip = Array.from(row.querySelectorAll('.chip, .btn')).find((b) => (b.getAttribute('data-value') || '') === value)
+    || row.querySelector('.chip');
+  if (chip) chip.focus({ preventScroll: true });
+}
 
 /** Step id (SPEC §4.2). */
 export const id = 'wedding';
@@ -141,15 +168,20 @@ function whenSection(ctx) {
       showTime();
     },
   });
+  // a one-tap suggestion fills the field but leaves the focus where it is: moving it into the text
+  // field would open the phone's keyboard over half the screen
   const setWording = (text) => {
     timeText.setValue(text);
     ctx.update((s) => { s.wedding.timeText = text; }, { render: false });
     showTime();
-    timeText.input.focus();
+    const words = text || formatTime(cleanText(ctx.state.wedding.time));
+    ui.announce(words ? S.wedding.shownAs(words) : S.wedding.noTime);
   };
   const suggest = h('div', { class: 'suggest' });
   const fillSuggestions = () => {
     const t = cleanText(ctx.state.wedding.time);
+    const active = document.activeElement;
+    const focused = active && suggest.contains(active) ? (active.getAttribute('data-value') || '') : null;
     suggest.replaceChildren(ui.chips({
       label: S.wedding.timeText,
       items: [onwardsText(t), S.wedding.evening, S.wedding.night].map((x) => ({ value: x, label: x })),
@@ -160,10 +192,11 @@ function whenSection(ctx) {
       clock.addEventListener('click', () => setWording(''));
       suggest.append(clock);
     }
+    refocusChip(suggest, focused);
   };
   const wording = ui.disclosure({
     label: S.wedding.changeWording, open: !!cleanText(w.timeText), icon: 'edit', className: 'disclosure--inline',
-    content: [timeText.el, suggest],
+    content: [timeText.el, suggest], key: ctx.cardId + '/wedding.timeText',
   });
   const showTime = () => {
     const s = ctx.state.wedding;
@@ -180,7 +213,7 @@ function whenSection(ctx) {
     optional: true, autocapitalize: 'words',
     onInput: (v) => ctx.update((s) => { s.wedding.city = v; }, { render: false }),
   });
-  const cityBox = ui.disclosure({ label: S.wedding.cityToggle, open: !!cleanText(w.city), content: city.el, icon: 'plus' });
+  const cityBox = ui.disclosure({ label: S.wedding.cityToggle, open: !!cleanText(w.city), content: city.el, icon: 'plus', key: ctx.cardId + '/wedding.city' });
 
   const zone = ui.select({
     label: S.wedding.zone, hint: S.wedding.zoneHint, field: 'wedding.timeZone', value: w.timeZone,
@@ -190,12 +223,16 @@ function whenSection(ctx) {
       const after = TIME_ZONES.find((z) => z[0] === value);
       if (!after || s.wedding.timeZone === value) return false;
       s.wedding.timeZone = value;
-      // the country code for replies follows the place until a number is typed
-      if (before && s.rsvp.code === before[3] && !s.rsvp.whatsapp) s.rsvp.code = after[3];
+      // the country code for replies follows the place until a number is typed (even one that is
+      // not right yet: its country code must not change under it)
+      const typed = s.rsvp.whatsapp || cleanText(draftOf(ctx.cardId).rsvp || '');
+      if (before && s.rsvp.code === before[3] && !typed) s.rsvp.code = after[3];
       return true;
     }),
   });
-  const zoneBox = ui.disclosure({ label: S.wedding.zoneToggle, open: w.timeZone !== TIME_ZONES[0][0], content: zone.el, icon: 'map' });
+  const zoneBox = ui.disclosure({
+    label: S.wedding.zoneToggle, open: w.timeZone !== TIME_ZONES[0][0], content: zone.el, icon: 'map', key: ctx.cardId + '/wedding.timeZone',
+  });
 
   return ui.section({
     title: S.wedding.whenTitle,
@@ -209,28 +246,71 @@ function whenSection(ctx) {
 function venueSection(ctx) {
   const { ui, state } = ctx;
   const v = state.venue;
+  const draft = draftOf(ctx.cardId);
   const name = ui.field({
     label: S.wedding.venueName, hint: S.wedding.venueNameHint, value: v.name, field: 'venue.name',
     max: LIMITS.venueName, autocapitalize: 'words',
-    onInput: (x) => { ctx.update((s) => { s.venue.name = x; }, { render: false }); showCheck(); },
+    onInput: (x) => {
+      if (arrivedMapText(name, 'name', x)) return;
+      ctx.update((s) => { s.venue.name = x; }, { render: false });
+      showCheck();
+    },
   });
   const address = ui.field({
     label: S.wedding.address, hint: S.wedding.addressHint, value: v.address, field: 'venue.address',
     max: LIMITS.venueAddress, autocapitalize: 'words',
-    onInput: (x) => { ctx.update((s) => { s.venue.address = x; }, { render: false }); showCheck(); },
+    onInput: (x) => {
+      if (arrivedMapText(address, 'address', x)) return;
+      ctx.update((s) => { s.venue.address = x; }, { render: false });
+      showCheck();
+    },
   });
   const offer = h('div', { class: 'offer', hidden: true, role: 'group' });
   const map = ui.textarea({
-    label: S.wedding.map, hint: S.wedding.mapHint, value: v.mapUrl, field: 'venue.mapUrl', rows: 2,
+    label: S.wedding.map, hint: S.wedding.mapHint, value: typeof draft.map === 'string' ? draft.map : v.mapUrl,
+    field: 'venue.mapUrl', rows: 2,
     autocapitalize: 'none', spellcheck: false, inputClass: 'field__input--url', hardMax: 4000,
     onInput: (text, ev) => onMap(text, ev && ev.inputType === 'insertFromPaste'),
     onChange: (text) => onMap(text, true),
   });
   const check = ui.linkButton(S.wedding.checkMap, '#', { kind: 'quiet', icon: 'map', attrs: { 'data-action': 'check-map' } });
 
+  // the whole Maps share message pasted into the venue name or address (the first box people see):
+  // it goes where it belongs — the link into "Map link", the words offered for the empty boxes
+  function moveToMap(box, text) {
+    map.setValue(text);
+    onMap(text, true);
+    box.setMessage(S.wedding.mapMoved, 'info');
+    const clearNote = () => { box.clearMessage(); box.input.removeEventListener('input', clearNote); };
+    setTimeout(() => box.input.addEventListener('input', clearNote), 0);
+    requestAnimationFrame(() => {
+      const target = offer.hidden ? map.el : offer;
+      try { target.scrollIntoView({ block: 'nearest' }); } catch (e) { /* old browser */ }
+    });
+  }
+  for (const box of [name, address]) {
+    box.input.addEventListener('paste', (ev) => {
+      const text = pastedMapText(ev);
+      if (!text) return;
+      ev.preventDefault();
+      moveToMap(box, text);
+    });
+  }
+  // the same when the text arrives in an empty box without a paste event (a phone keyboard's
+  // clipboard suggestion types it in): the box is emptied again and the text goes to "Map link"
+  function arrivedMapText(box, key, value) {
+    if (cleanText(ctx.state.venue[key])) return false;
+    const { url } = mapLinkFrom(String(value || ''));
+    if (!url || !isMapUrl(url)) return false;
+    box.setValue('');
+    moveToMap(box, value);
+    return true;
+  }
+
   function onMap(text, final) {
     const raw = String(text || '');
     if (!cleanText(raw, true)) {
+      delete draft.map;
       ctx.update((s) => { s.venue.mapUrl = ''; }, { render: false });
       map.clearMessage();
       offer.hidden = true;
@@ -238,6 +318,9 @@ function venueSection(ctx) {
       return;
     }
     const { url, rest } = mapLinkFrom(raw);
+    // words with no link in them are kept in the field (not on the card) until they are replaced
+    if (url) delete draft.map;
+    else draft.map = raw;
     ctx.update((s) => { s.venue.mapUrl = url; }, { render: false });
     if (url && rest) {
       map.setValue(url);                     // a whole pasted message: keep only the link here…
@@ -296,7 +379,8 @@ function venueSection(ctx) {
     noMap.textContent = !typed && cleanText(s.name) ? S.wedding.noMapYet : '';
     noMap.hidden = !noMap.textContent;
   }
-  if (cleanText(v.mapUrl)) {
+  if (typeof draft.map === 'string') map.setMessage(S.wedding.mapNoLink, 'warn');
+  else if (cleanText(v.mapUrl)) {
     if (isMapUrl(v.mapUrl)) map.setMessage(S.wedding.mapOk, 'ok');
     else map.setMessage(S.wedding.mapNotMap, 'error');
   }
@@ -314,6 +398,8 @@ function venueSection(ctx) {
 function rsvpSection(ctx) {
   const { ui, state } = ctx;
   const r = state.rsvp;
+  const cardId = ctx.cardId;
+  const draft = draftOf(cardId);
   const codes = PHONE_CODES.map(([c, label]) => ({ value: c, label: S.wedding.codeOption(label, c) }));
   if (!codes.some((c) => c.value === r.code)) codes.push({ value: r.code, label: '+' + r.code });
 
@@ -326,7 +412,8 @@ function rsvpSection(ctx) {
   });
   const number = ui.field({
     label: S.wedding.rsvp, hint: S.wedding.rsvpHint, type: 'tel', inputmode: 'tel', autocomplete: 'off',
-    value: phoneForInput(r.whatsapp, r.code), field: 'rsvp.whatsapp', optional: true, hardMax: 40,
+    value: typeof draft.rsvp === 'string' ? draft.rsvp : phoneForInput(r.whatsapp, r.code),
+    field: 'rsvp.whatsapp', optional: true, hardMax: 40,
     className: 'field--phone',
     onInput: () => readNumber(false),
     onChange: () => readNumber(true),
@@ -337,6 +424,7 @@ function rsvpSection(ctx) {
     const text = number.input.value;
     const cc = code.select.value;
     if (!cleanText(text)) {
+      delete draft.rsvp;
       ctx.update((s) => { s.rsvp.whatsapp = ''; }, { render: false });
       number.setMessage(S.wedding.rsvpNone, 'info');
       test.hidden = true;
@@ -344,24 +432,36 @@ function rsvpSection(ctx) {
     }
     const res = normalizePhone(text, cc);
     if (res.ok) {
+      delete draft.rsvp;
       ctx.update((s) => { s.rsvp.whatsapp = res.digits; }, { render: false });
       number.setMessage(S.wedding.rsvpOk(prettyPhone(res.digits, cc)), 'ok');
       test.setAttribute('href', 'https://wa.me/' + res.digits);
       test.hidden = false;
     } else {
-      // never keep a wrong number on the card: no RSVP button until the number is right
+      // never keep a wrong number on the card: no RSVP button until the number is right — but the
+      // typed text stays in the field (a draft), with its message, until it is put right
+      draft.rsvp = text;
       ctx.update((s) => { s.rsvp.whatsapp = ''; }, { render: false });
       if (final) number.setMessage(res.message, 'error');
       else number.clearMessage();
       test.hidden = true;
     }
   }
-  if (r.whatsapp) {
+  if (typeof draft.rsvp === 'string') {
+    number.setMessage(normalizePhone(draft.rsvp, r.code).message, 'error');
+    test.hidden = true;
+  } else if (r.whatsapp) {
     number.setMessage(S.wedding.rsvpOk(prettyPhone(r.whatsapp, r.code)), 'ok');
     test.setAttribute('href', 'https://wa.me/' + r.whatsapp);
   } else {
     test.hidden = true;
   }
+  // leaving the step with a number that is not right yet: say so (it is not on the card)
+  ctx.onLeave(() => {
+    const now = ctx.app && ctx.app.card;
+    const stays = ctx.app && ctx.app.view === 'step' && ctx.app.step === id && now && now.id === cardId;
+    if (!stays && typeof draft.rsvp === 'string' && cleanText(draft.rsvp)) ui.toast(S.wedding.rsvpNotSaved, { tone: 'warn', ms: 8000 });
+  });
 
   return ui.section({
     title: S.wedding.rsvpTitle,

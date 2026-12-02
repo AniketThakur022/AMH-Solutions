@@ -13,7 +13,11 @@
   <link rel="icon" href="builder/icon.svg" type="image/svg+xml" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600&amp;family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500&amp;display=swap" />
+  <!-- The heading fonts must never hold up the page: as media="print" this stylesheet blocks neither
+       drawing nor the scripts (a slow or stalled third-party request on patchy 4G would otherwise
+       leave a blank page); builder/boot.js switches it to all screens once it has arrived. Until then
+       (and without it) the headings use the fallback fonts in app.css. -->
+  <link rel="stylesheet" id="fontCss" media="print" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600&amp;family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500&amp;display=swap" />
   <link rel="stylesheet" href="builder/app.css" />
   <!-- fetch the app's modules in parallel instead of one after another (slow 4G) -->
   <link rel="modulepreload" href="builder/app.js" />
@@ -37,7 +41,7 @@
   <link rel="modulepreload" href="builder/steps/song.js" />
   <link rel="modulepreload" href="builder/steps/design.js" />
   <link rel="modulepreload" href="builder/steps/share.js" />
-  <noscript><style>.bootfail { visibility: visible; animation: none; } .loader { display: none; }</style></noscript>
+  <noscript><style>.bootfail { visibility: visible; animation: none; } .loader { display: none; } .bootfail [data-boot] { display: none !important; }</style></noscript>
 </head>
 <body>
   <div id="loader" class="loader" aria-hidden="true">
@@ -47,11 +51,15 @@
 
   <!-- Start-up messages. They are here (not in builder/strings.js) because they must work
        before — and without — the app's JavaScript modules. builder/boot.js picks one;
-       builder/app.js hides this box once it runs. -->
+       builder/app.js hides this box once it runs. With no reason picked, the box appears by
+       itself after 15 s (app.css) with the "slow" group: the app may still be on its way. -->
   <div id="bootFail" class="bootfail" role="alert">
     <div class="bootfail__box">
-      <p class="bootfail__title" data-boot="fail">This page could not start.</p>
-      <p class="bootfail__text" data-boot="fail">Please reload the page. If it still does not start, open it in an up-to-date Chrome or Safari.</p>
+      <p class="bootfail__title" data-boot="slow">Still loading…</p>
+      <p class="bootfail__text" data-boot="slow">The internet seems slow right now. Please wait a little longer, or reload the page.</p>
+      <p class="bootfail__title" data-boot="fail" hidden>This page could not start.</p>
+      <p class="bootfail__text" data-boot="fail" hidden>Please reload the page. If it still does not start, open it in an up-to-date Chrome or Safari.</p>
+      <p class="bootfail__actions" data-boot="slow fail"><button type="button" id="bootReload" class="bootfail__btn bootfail__btn--main">Reload the page</button></p>
       <p class="bootfail__title" data-boot="file" hidden>Open this page from its web address (not as a file)</p>
       <p class="bootfail__text" data-boot="file" hidden>The Wedding Card Maker works only when it is opened from its web address, for example https://… — not from a file on this device.</p>
       <p class="bootfail__title" data-boot="inapp" hidden>Open this page in Chrome or Safari so your work is saved</p>

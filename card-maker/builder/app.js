@@ -8,9 +8,24 @@
    {wcm: 1, v: 'home'|'step', card, step, sheet: <open sheets>, back: <the entry below>}.
    The phone's Back closes the top sheet, otherwise goes to the previous entry (the previous
    step). The in-app Back button uses history.back() when the entry below is the previous step,
-   so both Backs agree. popstate re-syncs the screen to whatever entry the browser lands on
-   (closing sheets, switching steps or cards); a removed card falls back to "My cards".
-   Preview frames are navigated with location.replace(), so they never add entries.
+   so both Backs agree; otherwise it takes the current entry's place (an earlier step never ends
+   up above a later one). A fresh visit that reopens a card at step N (no entries of ours below)
+   first writes "My cards" and steps 1…N-1 underneath, so the phone's Back walks back through the
+   steps to "My cards" before it leaves the app; a reload drops the entries of sheets that are
+   gone. popstate re-syncs the screen to whatever entry the browser lands on (closing sheets,
+   switching steps or cards); a removed card falls back to "My cards"; a blocked step sends the
+   browser back to where it came from. Preview frames never add entries (see preview.js).
+   Next/Back taps within 400 ms of the last one are ignored (a double tap moves one step).
+
+   SAVING  Autosave ≈ 700 ms after the last change, and at least every 2 s while changes keep
+   coming; flushed on pagehide and when the page is hidden. Tabs and windows with the same card
+   tell each other about every save (BroadcastChannel 'wcm-cards'): a tab without unsaved changes
+   shows the newest version (at once, or when it is shown again); a tab with unsaved changes
+   stops saving and asks which version to keep (banner 'other-tab').
+
+   KEYBOARD  The phone's bottom bar hides only while the on-screen keyboard is really open (a text
+   field has focus and the visual viewport is clearly shorter than without it) — never for date
+   or time pickers. Each step also ends with "Next: <step>" in the page (phones too).
 
    STEP MODULES  steps/*.js export {id, title, render(ctx)} and optionally `heading` and `intro`
    (shown above the form by the shell). render(ctx) returns a Node; it is called again after
@@ -68,7 +83,9 @@
         app.saveNow() · app.flushSave() · app.problems() · app.problemList(items) ·
         app.openPreview({guest}) · app.previewConfig() · app.refreshPreview() · app.refresh()
         (render the current screen again) · app.relTime(ms) · app.stepTitle(id) ·
-        app.stepNumber(id) · app.card · app.view · app.step · app.layout · app.registry · app.store
+        app.stepNumber(id) · app.card · app.view · app.step · app.layout · app.registry · app.store ·
+        app.isNewCard(id) (made with "Make a new card" in this page session)
+   3. Toasts are cleared when the screen changes: show one after app.go()/openCard() resolves.
 */
 
 import { h, debounce } from './util.js';
@@ -88,7 +105,11 @@ import * as designStep from './steps/design.js';
 import * as shareStep from './steps/share.js';
 
 const SAVE_DELAY_MS = 700;
+const SAVE_MAX_WAIT_MS = 2000;     // typing without a pause is still saved this often
 const PREVIEW_DELAY_MS = 600;
+const NAV_QUIET_MS = 400;          // a second Next/Back tap within this time is ignored
+const KEYBOARD_MIN_PX = 150;       // the visual viewport this much shorter = the on-screen keyboard is open
+const TABS_CHANNEL = 'wcm-cards';
 const DESKTOP_QUERY = '(min-width: 900px) and (min-height: 600px)';
 const ENGINE_URL = 'engine/card.html';
 /** Preview section per step: a section id, 'top', or null (keep the scroll position). */
@@ -116,8 +137,17 @@ let anchorPending;            // undefined = keep scroll; else ANCHOR_FOR value 
 let current = null;           // {ctx, local} of the rendered step or home
 let saveChain = Promise.resolve(true);
 let dirty = false;
+let saving = false;            // a save of this tab is being written
+let saveWaitingSince = 0;      // when the oldest change not yet saved was made
 let saveFailNoted = false;
 let lastBackup = 0;            // when the open card's last backup copy was saved (0 = never)
+let shownCardId = null;        // the card whose step is on screen
+let conflict = false;          // another tab saved this card while this one had changes: no autosave until the family chooses
+let staleCard = null;          // the open card's id when another tab saved it while this one was hidden
+let tabs = null;               // BroadcastChannel to the other tabs and windows of this app
+let otherTabNote = null;       // the toast "…you now see the newest version" (closed when the family must choose)
+const TAB_ID = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+const newCards = new Set();    // cards made with "Make a new card" in this page session
 
 const dom = {};
 const stateListeners = new Set();
@@ -221,16 +251,29 @@ function flushAfterBack() {
   }
 }
 
-function historyBack() {
+// our own move through the history (-1 = back, 1 = forward); pushes wait until its popstate landed
+function historyMove(delta) {
   pendingBacks += 1;
   clearTimeout(backTimer);
   backTimer = setTimeout(() => { pendingBacks = 0; flushAfterBack(); }, 1200);
-  history.back();
+  if (delta === 1) history.forward();
+  else history.back();
+}
+
+function historyBack() {
+  historyMove(-1);
 }
 
 function currentEntry() {
   const st = history.state;
   return st && st.wcm === 1 ? st : null;
+}
+
+// is {v, card, step} the screen shown now?
+function sameScreen(b) {
+  if (!b) return false;
+  if (b.v === 'home') return view === 'home';
+  return b.v === 'step' && view === 'step' && b.step === stepId && !!card && b.card === card.id;
 }
 
 async function onPopState(ev) {
@@ -262,7 +305,7 @@ async function syncTo(st) {
   const target = STEPS.includes(st.step) ? st.step : STEPS[0];
   if (st.card && (!card || card.id !== st.card)) {
     const ok = await openCard(st.card, { step: target, history: 'none' });
-    if (!ok) await showHome({ history: 'replace' });
+    if (!ok) await showHome({ history: 'replace', keepToasts: true });
     return;
   }
   if (!card) {
@@ -273,7 +316,9 @@ async function syncTo(st) {
   const why = blockedMessage(target);
   if (why) {
     ui.toast(why, { tone: 'warn' });
-    writeHistory('replace', entryFor({ back: st.back || null }));
+    // return to the entry the browser came from (never leave two entries of one screen behind):
+    // Forward into the blocked step → back again; Back into it → forward again
+    historyMove(sameScreen(st.back) ? -1 : 1);
     return;
   }
   showStep(target, { history: 'none' });
@@ -329,8 +374,10 @@ function goBack() {
     historyBack();
     return;
   }
-  if (want.v === 'home') showHome();
-  else go(want.step);
+  // the entry below is another screen (the family jumped here): this entry becomes the previous
+  // step, so the history never holds an earlier step above a later one
+  if (want.v === 'home') showHome({ history: 'replace' });
+  else go(want.step, { history: 'replace' });
 }
 
 function goNext() {
@@ -338,9 +385,25 @@ function goNext() {
   if (i >= 0 && i < STEPS.length - 1) go(STEPS[i + 1]);
 }
 
+let navBusyTimer = 0;
+// a Next or Back button: a second tap within NAV_QUIET_MS (a shaky double tap) does nothing
+function navTap(fn) {
+  return () => {
+    if (!ui.quietTap('nav', NAV_QUIET_MS)) return;
+    const html = document.documentElement;
+    html.classList.add('nav-busy');
+    clearTimeout(navBusyTimer);
+    navBusyTimer = setTimeout(() => html.classList.remove('nav-busy'), NAV_QUIET_MS);
+    fn();
+  };
+}
+
 function showStep(target, { history: mode = 'push' } = {}) {
   const leaving = currentEntry();
   const before = view === 'step' ? stepId : null;
+  const cardId = card ? card.id : null;
+  if (view !== 'step' || stepId !== target || shownCardId !== cardId) ui.clearToasts();   // notes about the screen being left
+  shownCardId = cardId;
   view = 'step';
   stepId = target;
   if (mode !== 'none') writeHistory(mode, entryFor({ back: mode === 'push' ? baseOf(leaving) : (leaving && leaving.back) || null }));
@@ -365,20 +428,39 @@ function setCard(next) {
   saveState = store && !store.persistent ? 'memory' : 'saved';
   dirty = false;
   lastBackup = 0;
+  conflict = false;
+  staleCard = null;
+  hideBanner('other-tab');
   renderSaveState();
   updateMemoryBanner();
   if (card) readLastBackup();
 }
 
+// A fresh visit opens a card at step N with nothing of ours below it: put "My cards" and the
+// earlier steps underneath, so the phone's Back goes to the previous step (SPEC §10.9), then to
+// "My cards", and only then leaves the app.
+function seedHistory(id, target) {
+  writeHistory('replace', { wcm: 1, v: 'home', card: id, step: null, sheet: 0, back: null });
+  let below = { v: 'home', card: id, step: null };
+  for (const s of STEPS.slice(0, Math.max(0, stepIndex(target)))) {
+    writeHistory('push', { wcm: 1, v: 'step', card: id, step: s, sheet: 0, back: below });
+    below = { v: 'step', card: id, step: s };
+  }
+}
+
 /**
  * Opens a card from the store and shows a step.
  * @param {string} id card id
- * @param {{step?: string, history?: 'push'|'replace'|'none'}} [opts]
+ * @param {{step?: string, history?: 'push'|'replace'|'none'|'seed'}} [opts]
+ *   'seed' (start-up only): replace the current entry with "My cards" and push steps 1…N
  * @returns {Promise<boolean>} false when the card is not on this phone
  */
 async function openCard(id, { step, history: mode = 'push' } = {}) {
   const token = ++navToken;
   await flushSave();
+  // the family removed this card a moment ago and now goes back to it (the phone's Back is the
+  // natural "undo"): the removal is cancelled, so the card is never deleted while it is open
+  const kept = typeof homeStep.keepCard === 'function' && homeStep.keepCard(id);
   let loaded = null;
   try { loaded = await store.loadCard(id, { registry }); } catch (e) { loaded = null; }
   if (token !== navToken) return false;
@@ -395,9 +477,15 @@ async function openCard(id, { step, history: mode = 'push' } = {}) {
     target = STEPS.includes(last) && !blockedMessage(last) ? last : STEPS[0];
   }
   if (token !== navToken) return false;
-  reportDropped(loaded.dropped);
   await new Promise((resolve) => whenSettled(resolve));
-  showStep(target, { history: mode });
+  if (mode === 'seed') {
+    seedHistory(id, target);
+    showStep(target, { history: 'push' });
+  } else {
+    showStep(target, { history: mode });
+  }
+  if (kept) ui.toast(S.home.kept(cardTitle()), { tone: 'ok', ms: 6000 });
+  reportDropped(loaded.dropped);
   notifyState();
   for (const fn of openedHooks) {
     try { fn(app, { id, state: card.state, media: card.media }); } catch (e) { report(e); }
@@ -418,6 +506,7 @@ async function newCard() {
   await flushSave();
   const state = newState(registry);
   const id = await store.createCard(state);
+  newCards.add(id);
   return openCard(id, { step: STEPS[0] });
 }
 
@@ -439,10 +528,12 @@ async function reloadCard({ step } = {}) {
 
 /**
  * Shows "My cards".
- * @param {{history?: 'push'|'replace'|'none'}} [opts]
+ * @param {{history?: 'push'|'replace'|'none', keepToasts?: boolean}} [opts]
+ *   keepToasts: a note made on the way here stays (e.g. "That card is no longer on this phone.")
  */
-async function showHome({ history: mode = 'push' } = {}) {
+async function showHome({ history: mode = 'push', keepToasts = false } = {}) {
   navToken += 1;
+  if (!keepToasts && view !== 'home') ui.clearToasts();
   await flushSave();
   if (ui.sheetDepth() > 0) {
     ui.closeAllSheets({ fromHistory: mode !== 'push', noFocus: true });
@@ -505,18 +596,27 @@ const saveSoon = debounce(() => saveNow(), SAVE_DELAY_MS);
 
 function scheduleSave() {
   dirty = true;
-  if (saveState !== 'failed' && saveState !== 'memory') setSaveState('saving');
+  if (saveState !== 'failed' && saveState !== 'memory' && saveState !== 'conflict') setSaveState('saving');
+  const now = Date.now();
+  if (!saveSoon.pending()) saveWaitingSince = now;
   saveSoon();
+  // a long run of typing never pauses for 700 ms: save at least every SAVE_MAX_WAIT_MS anyway, so a
+  // browser killed in the middle of typing loses at most the last couple of seconds
+  if (now - saveWaitingSince >= SAVE_MAX_WAIT_MS) saveSoon.flush();
 }
 
 function saveNow() {
   if (!card || !store) return saveChain;
+  if (conflict) return saveChain;           // the family first chooses which version to keep (banner)
   const target = card;
   dirty = false;
   saveChain = saveChain.then(async () => {
     let ok = false;
+    saving = true;
     try { ok = await store.saveCard(target.id, target.state); } catch (e) { ok = false; }
-    if (target !== card) return ok;
+    saving = false;
+    if (ok) tellOtherTabs(target.id);
+    if (target !== card || conflict) return ok;        // another card is open, or the family is choosing
     if (!ok) {
       setSaveState('failed');
       if (!saveFailNoted) {
@@ -565,6 +665,95 @@ function backup() {
     try { return backupHook(app); } catch (e) { report(e); }
   }
   return go('share');
+}
+
+/* =====================================================================
+   The same card in two tabs or windows
+   ===================================================================== */
+
+// Each tab keeps the whole card in memory and a save writes all of it, so a tab that missed
+// another tab's save would wipe it with its next one. Every save is therefore announced; a tab
+// with the same card open and nothing unsaved shows the newest version (when it is next on
+// screen); one with unsaved changes stops saving and lets the family choose.
+function watchOtherTabs() {
+  if (typeof BroadcastChannel !== 'function') return;
+  try { tabs = new BroadcastChannel(TABS_CHANNEL); } catch (e) { tabs = null; return; }
+  tabs.addEventListener('message', (ev) => {
+    const d = ev && ev.data;
+    if (!d || typeof d !== 'object' || d.type !== 'saved' || d.tab === TAB_ID || typeof d.card !== 'string') return;
+    if (!card || d.card !== card.id) return;
+    if (!store || !store.persistent) return;           // memory only: every tab has its own copy
+    if (document.visibilityState === 'hidden' && !dirty && !saving && !saveSoon.pending()) {
+      staleCard = card.id;                  // not on screen: catch up when it is shown again
+      return;
+    }
+    otherTabSaved();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && card && staleCard === card.id) otherTabSaved();
+  });
+}
+
+function tellOtherTabs(id) {
+  if (!tabs) return;
+  try { tabs.postMessage({ type: 'saved', card: id, tab: TAB_ID }); } catch (e) { /* closed */ }
+}
+
+function otherTabSaved() {
+  staleCard = null;
+  if (!card) return;
+  if (dirty || saving || saveSoon.pending()) {
+    startConflict();
+    return;
+  }
+  const id = card.id;
+  refreshFromStore().then((ok) => {
+    if (ok && card && card.id === id) otherTabNote = ui.toast(S.header.reloadedOther, { tone: 'info', ms: 6000 });
+  });
+}
+
+// the open card again from the store, on the screen shown now (no navigation, sheets stay open)
+async function refreshFromStore() {
+  if (!card || !store) return false;
+  const id = card.id;
+  let loaded = null;
+  try { loaded = await store.loadCard(id, { registry }); } catch (e) { loaded = null; }
+  if (!loaded || !card || card.id !== id || dirty || conflict) return false;
+  card = { id, state: loaded.state, media: loaded.media };
+  renderTitle();
+  if (view === 'step' || view === 'home') renderView({ keepFocus: true });
+  previewSoon();
+  problemsSoon();
+  notifyState();
+  return true;
+}
+
+function startConflict() {
+  if (conflict || !card) return;
+  conflict = true;
+  saveSoon.cancel();
+  if (otherTabNote) otherTabNote.close();
+  setSaveState('conflict');
+  showBanner('other-tab', {
+    tone: 'warn',
+    message: S.header.otherTab,
+    actions: [
+      {
+        label: S.header.keepMine, kind: 'primary',
+        run: () => { endConflict(); dirty = true; setSaveState('saving'); saveNow(); },
+      },
+      {
+        label: S.header.useOther, kind: 'secondary',
+        run: () => { saveSoon.cancel(); endConflict(); dirty = false; refreshFromStore(); },
+      },
+    ],
+  });
+}
+
+function endConflict() {
+  conflict = false;
+  hideBanner('other-tab');
+  setSaveState(store && !store.persistent ? 'memory' : 'saved');
 }
 
 /* =====================================================================
@@ -620,7 +809,11 @@ function openPreview({ guest = false } = {}) {
   if (!card) return null;
   const screen = h('div', { class: 'pvsheet__screen' });
   let guestMode = !!guest;
-  const toggleBtn = ui.button(guestMode ? S.preview.still : S.preview.guest, { kind: 'secondary', size: 'small', icon: guestMode ? 'eye' : 'play' });
+  const toggleBtn = ui.button('', { kind: 'secondary', size: 'small' });
+  // the button names (and pictures) what it switches to
+  const paintToggle = () => toggleBtn.replaceChildren(
+    ui.icon(guestMode ? 'eye' : 'play'), h('span', { class: 'btn__label' }, guestMode ? S.preview.still : S.preview.guest));
+  paintToggle();
   let pv = null;
   const sheet = ui.openSheet({
     title: guest && isDesktop() ? S.preview.guestTitle : S.preview.title,
@@ -630,17 +823,23 @@ function openPreview({ guest = false } = {}) {
     body: screen,
     onClose: () => { if (pv) pv.destroy(); },
   });
-  pv = createPreview(screen, { engineUrl: ENGINE_URL, double: false, registry });
+  pv = createPreview(screen, {
+    engineUrl: ENGINE_URL, double: false, registry,
+    // Escape pressed inside the card (after a click on it) still closes the sheet
+    onEscape: () => { if (ui.topSheet() === sheet) sheet.close({ reason: 'escape' }); },
+  });
   const show = () => {
     const cfg = previewConfig();
     if (!cfg) return;
+    // the guest view opens the cover and plays the entrance, but the song starts only when the
+    // family taps the card's music button (SPEC §10.9) — no sudden sound in a quiet room
     pv.render(cfg, guestMode
-      ? { cover: true, animate: true, music: true, anchor: 'top' }
+      ? { cover: true, animate: true, music: false, anchor: 'top' }
       : { cover: false, animate: false, music: false, anchor: ANCHOR_FOR[stepId] || 'top' });
   };
   toggleBtn.addEventListener('click', () => {
     guestMode = !guestMode;
-    toggleBtn.querySelector('.btn__label').textContent = guestMode ? S.preview.still : S.preview.guest;
+    paintToggle();
     show();
   });
   show();
@@ -649,9 +848,12 @@ function openPreview({ guest = false } = {}) {
 
 /**
  * Large text (or a narrow phone): when Back · Preview · Next do not fit on one row, the bar shows
- * Back · Next with Preview below; when the header has no room for the card's name, it wraps onto
- * two rows and scrolls away with the page. The bar's real height feeds --bar-h (content padding,
- * toasts and the Undo bar stay above it).
+ * Back · Next with Preview below, and when even that is too narrow (page zoom), without icons and
+ * with less padding — a word is never broken. When the header has no room for the card's name, it
+ * wraps onto two rows and scrolls away with the page. On a short screen (landscape, zoom) the CSS
+ * lets the header and the bar scroll with the page. The fixed bar's real height feeds --bar-h
+ * (content padding, toasts and the Undo bar stay above it); the sticky header's (and banners')
+ * height feeds --sticky-top (anything scrolled into view lands below them).
  */
 function fitChrome() {
   if (!dom.bar || !dom.top) return;
@@ -660,12 +862,13 @@ function fitChrome() {
   const names = view === 'step' && card ? dom.cardNames : dom.homeNames;
   const em = parseFloat(getComputedStyle(dom.title).fontSize) || 20;
   if (!dom.cardsBtn.hidden && names.getBoundingClientRect().width < em * 9) dom.top.classList.add('top--wrap');
+  html.style.setProperty('--sticky-top', Math.ceil(stickyTop()) + 'px');
   if (dom.bar.hidden) {
     html.style.removeProperty('--bar-h');
     return;
   }
   if (html.classList.contains('is-typing')) return;     // the bar is away while the keyboard is open
-  dom.bar.classList.remove('bar--stack');
+  dom.bar.classList.remove('bar--stack', 'bar--tight');
   dom.bar.classList.add('bar--measure');
   const buttons = [dom.barBack, dom.barPreview, dom.barNext].filter((b) => !b.hidden);
   const gap = parseFloat(getComputedStyle(dom.bar).columnGap) || 8;
@@ -674,7 +877,19 @@ function fitChrome() {
   const room = dom.bar.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
   dom.bar.classList.remove('bar--measure');
   if (need > room + 0.5) dom.bar.classList.add('bar--stack');
-  html.style.setProperty('--bar-h', Math.ceil(dom.bar.getBoundingClientRect().height) + 'px');
+  const cut = () => buttons.some((b) => { const l = b.querySelector('.btn__label'); return !!l && l.scrollWidth > l.clientWidth + 1; });
+  if (dom.bar.classList.contains('bar--stack') && cut()) dom.bar.classList.add('bar--tight');
+  const fixed = getComputedStyle(dom.bar).position === 'fixed';
+  html.style.setProperty('--bar-h', fixed ? Math.ceil(dom.bar.getBoundingClientRect().height) + 'px' : '0px');
+}
+
+// height of what stays stuck at the top of the page while it scrolls (phones: header and banners)
+function stickyTop() {
+  let px = 0;
+  for (const el of [dom.top, dom.banners]) {
+    if (el && getComputedStyle(el).position === 'sticky') px += el.getBoundingClientRect().height;
+  }
+  return px;
 }
 
 function fitPhone() {
@@ -779,6 +994,7 @@ function renderBanners() {
   b.actions.length ? h('div', { class: 'banner__actions' }, b.actions.map((a) => ui.button(a.label, {
     kind: a.kind || 'secondary', size: 'small', onClick: () => { try { a.run(app); } catch (e) { report(e); } },
   }))) : null)));
+  fitChrome();                // the banners are part of what stays stuck at the top
 }
 
 /**
@@ -891,10 +1107,10 @@ function buildShell(root) {
   dom.cardsBtn.addEventListener('click', () => { if (view !== 'home') showHome(); });
   dom.cardNames.addEventListener('click', openSaveSheet);
   dom.fixBtn.addEventListener('click', openProblems);
-  dom.formBack.addEventListener('click', goBack);
-  dom.formNext.addEventListener('click', goNext);
-  dom.barBack.addEventListener('click', goBack);
-  dom.barNext.addEventListener('click', goNext);
+  dom.formBack.addEventListener('click', navTap(goBack));
+  dom.formNext.addEventListener('click', navTap(goNext));
+  dom.barBack.addEventListener('click', navTap(goBack));
+  dom.barNext.addEventListener('click', navTap(goNext));
   dom.barPreview.addEventListener('click', () => openPreview());
   dom.guestBtn.addEventListener('click', () => openPreview({ guest: true }));
   if (typeof ResizeObserver === 'function') new ResizeObserver(() => fitPhone()).observe(dom.phoneWrap);
@@ -911,9 +1127,9 @@ function renderTitle() {
 
 function renderSaveState() {
   if (!dom.save) return;
-  const map = { saved: S.header.saved, saving: S.header.saving, failed: S.header.notSaved, memory: S.header.notSaved };
+  const map = { saved: S.header.saved, saving: S.header.saving, failed: S.header.notSaved, memory: S.header.notSaved, conflict: S.header.conflict };
   dom.saveText.textContent = map[saveState] || S.header.saved;
-  dom.backupText.textContent = saveState === 'failed' || saveState === 'memory' ? ''
+  dom.backupText.textContent = saveState === 'failed' || saveState === 'memory' || saveState === 'conflict' ? ''
     : (lastBackup ? S.header.lastBackup(relTime(lastBackup)) : S.header.lastBackupNever);
   dom.save.setAttribute('data-state', saveState);
   document.documentElement.setAttribute('data-save', saveState);
@@ -960,7 +1176,11 @@ function renderChrome() {
   dom.stepNav.hidden = !onStep || !isDesktop();
   dom.side.hidden = !onStep || !isDesktop();
   dom.bar.hidden = !onStep || isDesktop();
-  dom.formNav.hidden = !onStep || !isDesktop();
+  const lastStep = stepIndex(stepId) >= STEPS.length - 1;
+  // the end of every step says where Next goes — on phones too, where it is the one Next in reach
+  // while the keyboard covers the bottom bar (the bar has Back, so the page shows only Next)
+  dom.formNav.hidden = !onStep || (!isDesktop() && lastStep);
+  dom.formBack.hidden = !isDesktop();
   dom.stepHead.hidden = !onStep;
   if (onStep) {
     const i = stepIndex(stepId);
@@ -1127,8 +1347,7 @@ export function relTime(ms) {
   if (dayDiff === 0) return S.time.hours(hours);
   if (dayDiff === 1) return S.time.yesterday;
   if (dayDiff < 30) return S.time.days(dayDiff);
-  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  return S.time.on(then.getDate() + ' ' + months[then.getMonth()] + ' ' + then.getFullYear());
+  return S.time.on(then.getDate() + ' ' + S.time.monthsShort[then.getMonth()] + ' ' + then.getFullYear());
 }
 
 /* =====================================================================
@@ -1149,23 +1368,47 @@ function applyLayout(mq) {
   }
 }
 
-const TEXT_TYPES = new Set(['text', 'search', 'email', 'tel', 'url', 'number', 'password', 'date', 'time', 'datetime-local', 'month', 'week']);
+// fields that bring up the on-screen keyboard (date and time fields open a picker instead)
+const TEXT_TYPES = new Set(['text', 'search', 'email', 'tel', 'url', 'number', 'password']);
 function isTextControl(el) {
   if (!el || !el.tagName) return false;
   if (el.tagName === 'TEXTAREA') return true;
   return el.tagName === 'INPUT' && TEXT_TYPES.has(String(el.type).toLowerCase());
 }
 
-function watchTyping() {
+const fullHeights = new Map();   // layout width → the tallest visual viewport seen at it (no keyboard)
+
+// Is the on-screen keyboard up? The visual viewport is then clearly shorter than the tallest one
+// seen at this width — whether the browser shrinks the page (older Android Chrome) or only
+// covers it (iPhone, Android Chrome 108+). A field can keep the focus after the keyboard was put
+// away (Android's Back key); then the bar must come back. Without visualViewport: a focused
+// text field means the keyboard is up.
+function keyboardUp() {
+  const vv = window.visualViewport;
+  if (!vv) return true;
+  const width = window.innerWidth;
+  const now = vv.height * (vv.scale || 1);       // pinch zoom does not count
+  const tallest = Math.max(fullHeights.get(width) || 0, now);
+  fullHeights.set(width, tallest);
+  return tallest - now > Math.min(KEYBOARD_MIN_PX, tallest * 0.2);
+}
+
+function updateTyping() {
   const html = document.documentElement;
-  document.addEventListener('focusin', (e) => { if (isTextControl(e.target)) html.classList.add('is-typing'); });
-  document.addEventListener('focusout', () => {
-    setTimeout(() => {
-      if (isTextControl(document.activeElement) || !html.classList.contains('is-typing')) return;
-      html.classList.remove('is-typing');
-      fitChrome();
-    }, 0);
-  });
+  const up = keyboardUp();                       // always measured, so the tallest height is known
+  const typing = up && isTextControl(document.activeElement);
+  if (typing === html.classList.contains('is-typing')) return;
+  html.classList.toggle('is-typing', typing);
+  if (!typing) fitChrome();
+}
+
+function watchTyping() {
+  document.addEventListener('focusin', updateTyping);
+  // the bar comes back only after the tap that moved the focus has landed (nothing jumps under it)
+  document.addEventListener('focusout', () => ui.afterPress(updateTyping));
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', updateTyping);
+  window.addEventListener('resize', updateTyping);
+  updateTyping();
 }
 
 /* =====================================================================
@@ -1224,6 +1467,8 @@ export const app = {
   refreshPreview: refreshPreviewNow,
   refresh: () => { if (view === 'home' || view === 'step') renderView({ keepFocus: true }); },
   relTime,
+  /** True for a card made with "Make a new card" in this page session. @param {string} id */
+  isNewCard: (id) => newCards.has(id),
 };
 
 /* =====================================================================
@@ -1261,8 +1506,32 @@ async function firstScreen() {
     const id = await store.getSetting('currentCard');
     if (typeof id === 'string') target = { id };
   }
-  if (target && (await openCard(target.id, { step: target.step, history: 'replace' }))) return;
-  await showHome({ history: 'replace' });
+  // a reload keeps the entries below it; a fresh visit has none of ours: write them (seedHistory)
+  const mode = st && st.back ? 'replace' : 'seed';
+  if (target && (await openCard(target.id, { step: target.step, history: mode }))) return;
+  await showHome({ history: 'replace', keepToasts: true });
+}
+
+// After a reload with a sheet open (e.g. the preview), the entry still counts that sheet, but it is
+// gone: step back to the entry below first, so the first Back press shows something. Runs before
+// the app listens to popstate.
+async function dropStaleSheetEntries() {
+  const st = currentEntry();
+  const n = st && Number.isInteger(st.sheet) && st.sheet > 0 && st.back ? st.sheet : 0;
+  if (!n) return;
+  await new Promise((resolve) => {
+    let timer = 0;
+    const done = () => {
+      clearTimeout(timer);
+      window.removeEventListener('popstate', done);
+      resolve();
+    };
+    window.addEventListener('popstate', done);
+    timer = setTimeout(done, 1500);
+    try { history.go(-n); } catch (e) { done(); }
+  });
+  const now = currentEntry();
+  if (now && now.sheet) writeHistory('replace', { ...now, sheet: 0 });
 }
 
 async function start() {
@@ -1297,10 +1566,12 @@ async function start() {
   watchTyping();
   window.addEventListener('resize', () => fitChrome());
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => fitChrome());
+  await dropStaleSheetEntries();
   window.addEventListener('popstate', onPopState);
   window.addEventListener('beforeunload', onBeforeUnload);
   window.addEventListener('pagehide', () => { flushSave(); });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
+  watchOtherTabs();
 
   registry = await loadRegistry();
   if (!registry) ui.toast(S.app.designsFailed, { tone: 'warn', ms: 9000 });

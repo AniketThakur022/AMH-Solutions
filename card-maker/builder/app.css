@@ -55,6 +55,10 @@ html {
   text-size-adjust: 100%;
   background: var(--ivory);
   color: var(--ink);
+  /* phones: whatever is scrolled into view (a new function, "Fix this", a field getting the focus,
+     an opened panel) lands below the sticky header and above the bottom bar — app.js measures both */
+  scroll-padding-top: calc(var(--sticky-top, var(--top-h)) + 12px);
+  scroll-padding-bottom: calc(var(--bar-h) + var(--safe-b) + 12px);
 }
 
 body {
@@ -216,7 +220,7 @@ html.app-on .loader { display: none; }
 .save__backup::before { content: '·'; margin-right: 7px; }
 .save[data-state="saving"] { color: var(--gold-d); }
 .save[data-state="saving"] .save__dot { animation: wcm-breathe 1s ease-in-out infinite; }
-.save[data-state="failed"], .save[data-state="memory"] { color: var(--error); }
+.save[data-state="failed"], .save[data-state="memory"], .save[data-state="conflict"] { color: var(--error); }
 @media (min-width: 600px) { .save__backup { display: inline; } }
 
 /* ------------------------------------------------------------------ banners */
@@ -267,6 +271,10 @@ html[data-view="home"] .main__inner { padding-bottom: 40px; }
 .stephead__intro { margin-top: 6px; color: var(--ink-soft); font-size: 1.0625rem; }
 
 .formnav { display: flex; justify-content: space-between; gap: 12px; margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--line); }
+.formnav__next { margin-left: auto; }
+/* phones: the end of the step says where Next goes (the bar has Back · Preview · Next as well) */
+html[data-layout="phone"] .formnav { margin-top: 8px; padding-top: 16px; }
+html[data-layout="phone"] .formnav__next { flex: 1 1 auto; max-width: 30rem; }
 
 .loading { display: flex; align-items: center; gap: 12px; padding: 40px 0; color: var(--ink-soft); justify-content: center; }
 .loading__spin, .pv__spinner {
@@ -539,7 +547,10 @@ html[data-view="home"] .main__inner { padding-bottom: 40px; }
 
 /* ------------------------------------------------------------------ step pieces */
 
-.step__foot { color: var(--ink-soft); font-size: .9375rem; margin: 4px 2px 12px; }
+.step__note { display: flex; align-items: flex-start; gap: 8px; color: var(--ink-soft); font-size: .9375rem; margin: -4px 4px 14px; }
+.step__note .icon { flex: none; margin-top: 2px; color: var(--maroon); }
+/* "Who is sending this invitation?" on a new card: the question waits for an answer */
+.card--ask { border-color: #e7c590; box-shadow: 0 0 0 3px rgba(201, 162, 75, .22), var(--shadow); }
 .timeline-words { margin-top: -8px; margin-bottom: 8px; }
 .timeline-words .shownas { margin: 0; }
 .suggest { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
@@ -569,7 +580,10 @@ html[data-view="home"] .main__inner { padding-bottom: 40px; }
 .event__title { font-family: var(--f-head); font-weight: 700; font-size: 1.45rem; line-height: 1.1; color: var(--maroon-d); }
 .event__when { font-size: .9375rem; color: var(--ink-soft); margin-top: 2px; }
 .event__tools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px; margin-left: auto; }
+.event__tools .btn--withtext { padding: 0 10px; gap: 6px; font-size: 1rem; }
 .event__place { padding: 2px 0 0; }
+.disclosure--picture { margin-top: -6px; }
+.disclosure--picture > .disclosure__panel { padding-top: 4px; }
 .linked {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px;
   margin: 0 0 18px; padding: 14px 16px;
@@ -600,7 +614,7 @@ html[data-view="home"] .main__inner { padding-bottom: 40px; }
 .home__new .btn { width: 100%; max-width: 26rem; }
 .home__ready { margin-top: 12px; color: var(--ink-soft); font-size: 1rem; }
 .home__ready strong { color: var(--ink); }
-.home__switch { margin: -4px 0 12px; color: var(--ink-soft); font-size: .9375rem; }
+.cardtile__note { flex: 1 1 100%; margin-top: -2px; color: var(--ink-soft); font-size: .9375rem; }
 .cardlist { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
 .cardlist__loading, .cardlist__empty { color: var(--ink-soft); padding: 4px 0 10px; }
 .cardtile {
@@ -648,19 +662,36 @@ html[data-view="home"] .main__inner { padding-bottom: 40px; }
   box-shadow: 0 -1px 0 rgba(201, 162, 75, .35), 0 -6px 20px rgba(78, 16, 22, .07);
 }
 .bar .btn { flex: 1 1 0; min-width: 0; padding-left: 10px; padding-right: 10px; }
+.bar .btn__label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* never "Ba / ck" */
 .bar .bar__preview { flex: 0 1 auto; }
 .bar .bar__next { flex: 1.3 1 0; }
 .bar--measure .btn, .bar--measure .bar__next, .bar--measure .bar__preview { flex: none; white-space: nowrap; }
+.bar--measure .btn__label { overflow: visible; }
 .bar--stack { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "back next" "preview preview"; }
 .bar--stack .bar__back { grid-area: back; }
 .bar--stack .bar__next { grid-area: next; }
 .bar--stack .bar__preview { grid-area: preview; }
+/* page zoom on a small phone: even stacked, the words need the room the icons took */
+.bar--tight .btn { gap: 0; padding-left: 6px; padding-right: 6px; }
+.bar--tight .btn .icon { display: none; }
 .top--wrap { position: relative; flex-wrap: wrap; }
 .top--wrap .top__brand { flex: 1 1 100%; }
-.top--wrap .top__cards { margin-left: auto; }
 .top--wrap + .banners { top: 0; }
-html.is-typing .bar { display: none; }
+.top--wrap .top__cards { margin-left: auto; }
+@media not all and (max-height: 500px) {
+  html.is-typing .bar { display: none; }     /* the on-screen keyboard is up: the bar would sit on it */
+}
 html.is-typing .main__inner { padding-bottom: 32px; }
+
+/* a short screen (a phone on its side, page zoom): the header and the bar scroll with the page,
+   so the form is not squeezed between them; the bar then ends the page (it is the step's nav) */
+@media (max-height: 500px) {
+  .top { position: relative; }
+  .banners { position: relative; top: 0; }
+  .bar { position: static; box-shadow: none; margin-top: 8px; }
+  html[data-layout="phone"] .formnav { display: none; }
+  .main__inner { padding-bottom: 20px; }
+}
 
 /* ------------------------------------------------------------------ desktop step list + preview */
 
@@ -832,11 +863,13 @@ html[data-view="home"] .bottomstack, html.is-typing .bottomstack { bottom: calc(
 @media (min-width: 900px) and (min-height: 600px) {
   :root { --top-h: 4rem; }
   html, body { height: 100%; }
+  html { scroll-padding: 0; }
   body { overflow: hidden; }
   #app { display: flex; flex-direction: column; height: 100%; min-height: 0; }
   .top { position: relative; padding: 10px 20px; }
   .top__title { font-size: 1.45rem; }
   .banners { position: relative; top: 0; }
+  .main { scroll-padding: 16px 0; }
   .shell {
     flex: 1; min-height: 0;
     display: grid;

@@ -4,10 +4,12 @@
 // Env:  PORT (default 8831): card-maker/ is served on PORT (the app at /, as on the publish server) and the
 //       repository root on PORT+1 (the app at /card-maker/, as on GitHub Pages).
 //       SHOTS: folder for the screenshots (default: <tmp>/wcm-ui-1-shots).
+//       ONLY: run some parts only, e.g. ONLY=main,fixes (parts: main, boot, small, extensions, nested, fixes).
 // Fails on page errors, console errors, failed requests (HTTP ≥ 400 or network errors), dialogs and any
 // securitypolicyviolation — except the deliberate ones: GET api/health answers 404 on a static host (the
-// app then works in helper mode), requests aborted when an old preview frame is navigated away, and the
+// app then works in helper mode), requests of a preview frame aborted when that frame is retired, and the
 // file: page of the boot check (its modules are blocked on purpose).
+// The part "review fixes" pins every bug found by the two UI-1 reviews (ids FAM-n, ENG-n in the names).
 'use strict';
 const fs = require('fs');
 const os = require('os');
@@ -27,6 +29,8 @@ const BASE = `http://127.0.0.1:${PORT}/`;
 const NESTED = `http://127.0.0.1:${PORT + 1}/card-maker/`;
 const SHOTS = process.env.SHOTS || path.join(os.tmpdir(), 'wcm-ui-1-shots');
 fs.mkdirSync(SHOTS, { recursive: true });
+const ONLY = String(process.env.ONLY || '').split(',').map((s) => s.trim()).filter(Boolean);
+const runs = (partName) => !ONLY.length || ONLY.includes(partName);
 
 const PHONE = { width: 390, height: 844 };
 const DESKTOP = { width: 1440, height: 900 };
@@ -64,10 +68,12 @@ async function part(name, fn) {
 
 // runs in every frame before the page's own scripts: CSP violations become console errors (and so
 // fail the run); the builder page records the preview messages it receives, the card frames record
-// the render messages they receive
+// the render messages they receive. A frame stores only objects made in the top page's realm (via
+// top.JSON.parse), so the records never keep a retired frame's document alive (a leak would show).
 function initScript() {
   document.addEventListener('securitypolicyviolation', (e) => console.error('CSP violation: ' + e.violatedDirective + ' ' + e.blockedURI));
   if (window.top === window) {
+    window.__wcmOut = [];
     window.__wcmIn = [];
     window.addEventListener('message', (e) => {
       const d = e.data;
@@ -86,13 +92,14 @@ function initScript() {
       if (!d || d.type !== 'wcm:render') return;
       try {
         const m = /[?&]preview=(\d+)/.exec(location.search);
-        const out = window.top.__wcmOut || (window.top.__wcmOut = []);
+        const top = window.top;
         const c = d.config || {};
-        out.push({
+        const rec = JSON.stringify({
           frameId: m ? +m[1] : 0, id: d.id, anchor: d.anchor, scrollY: d.scrollY, cover: d.cover, animate: d.animate,
           music: d.music, templateHref: d.templateHref, inkSrc: d.inkSrc,
           names: c.couple ? [c.couple.first && c.couple.first.name, c.couple.second && c.couple.second.name] : null,
         });
+        if (top.__wcmOut) top.__wcmOut.push(top.JSON.parse(rec));
       } catch (x) { /* the parent went away */ }
     }, true);
   }
@@ -112,7 +119,7 @@ function watch(page, label, { allowConsole = [], allowFailed = [] } = {}) {
   page.on('response', (r) => { if (r.status() >= 400 && !allowedUrl(r.url())) errors.push(label + ' http ' + r.status() + ' ' + r.url()); });
   page.on('requestfailed', (r) => {
     const why = (r.failure() || {}).errorText || '';
-    if (why === 'net::ERR_ABORTED') return;                     // an old preview frame was navigated away
+    if (why === 'net::ERR_ABORTED' && fromPreviewFrame(r)) return;      // that preview frame was retired
     if (allowFailed.some((re) => re.test(r.url()))) return;
     if (/^https:\/\/fonts\.(googleapis|gstatic)\.com\//.test(r.url())) { fontNotes.add(why); return; }
     errors.push(label + ' request failed ' + r.url() + ' ' + why);
@@ -124,6 +131,16 @@ function watch(page, label, { allowConsole = [], allowFailed = [] } = {}) {
   });
   page.on('dialog', (d) => { errors.push(label + ' DIALOG ' + d.message()); d.dismiss().catch(() => {}); });
   return errors;
+}
+
+// a request made by (or for) a builder preview frame: preview.js names each one "wcm-preview-<n>"
+function fromPreviewFrame(r) {
+  try {
+    const f = r.frame();
+    return !!f && /^wcm-preview-\d+$/.test(f.name());
+  } catch (e) {
+    return false;
+  }
 }
 
 async function newContext(browser, viewport, extra = {}) {
@@ -152,22 +169,35 @@ async function waitStep(page, step) {
 async function waitSaved(page) {
   await page.waitForFunction(() => document.documentElement.getAttribute('data-save') === 'saved', null, { timeout: 8000 });
 }
-// the phone's bottom bar hides while a text field has focus (the keyboard is open): close it first
+// the phone's bottom bar hides while the on-screen keyboard is up: put it away first
 async function closeKeyboard(page) {
   await page.evaluate(() => { const a = document.activeElement; if (a && a !== document.body && a.blur) a.blur(); });
   await page.waitForFunction(() => !document.documentElement.classList.contains('is-typing'));
 }
+// Next/Back ignore a second tap within 400 ms (a shaky double tap): a test waits that out, as a person does
+async function navReady(page) {
+  await page.waitForFunction(() => !document.documentElement.classList.contains('nav-busy'));
+}
 async function bar(page, cls) {
   await closeKeyboard(page);
+  if (/__(next|back)/.test(cls)) await navReady(page);
   await page.click(cls);
 }
 async function next(page) {
-  if (isDesktop(page)) await page.click('.formnav__next');
-  else await bar(page, '.bar__next');
+  if (isDesktop(page)) {
+    await navReady(page);
+    await page.click('.formnav__next');
+  } else {
+    await bar(page, '.bar__next');
+  }
 }
 async function back(page) {
-  if (isDesktop(page)) await page.click('.formnav__back');
-  else await bar(page, '.bar__back');
+  if (isDesktop(page)) {
+    await navReady(page);
+    await page.click('.formnav__back');
+  } else {
+    await bar(page, '.bar__back');
+  }
 }
 async function goStep(page, step) {
   if (isDesktop(page)) await page.click('.steplist__btn[data-step="' + step + '"]');
@@ -185,6 +215,10 @@ async function goStep(page, step) {
 async function fill(page, field, text) {
   await page.fill(sel(field), text);
 }
+// a disclosure button: opened when it is closed (an open panel is remembered, ENG-11)
+async function openPanel(page, button) {
+  if ((await page.getAttribute(button, 'aria-expanded')) !== 'true') await page.click(button);
+}
 async function valueOf(page, field) {
   return page.$eval(sel(field), (el) => el.value);
 }
@@ -195,6 +229,16 @@ async function msgOf(page, field) {
     const m = box && box.querySelector('.field__msg, .group__msg');
     return m ? m.textContent : null;
   });
+}
+// a message shown when a field is left appears once the tap or key that left it has landed
+async function waitMsg(page, field, re) {
+  await page.waitForFunction(([f, src]) => {
+    const el = document.querySelector('[data-field="' + f + '"]');
+    const box = el && el.closest('.field, .group');
+    const m = box && box.querySelector('.field__msg, .group__msg');
+    return !!m && new RegExp(src).test(m.textContent);
+  }, [field, re.source], { timeout: 5000 }).catch(() => {});
+  return msgOf(page, field);
 }
 
 async function readCards(page) {
@@ -227,6 +271,7 @@ async function noSideScroll(page) {
     for (const lab of document.querySelectorAll('.bar:not([hidden]) .btn__label, .top .btn__label')) {
       const lh = parseFloat(getComputedStyle(lab).lineHeight) || 20;
       if (lab.offsetParent && lab.getBoundingClientRect().height > lh * 2.2) over.push('label "' + lab.textContent + '" wraps into ' + Math.round(lab.getBoundingClientRect().height / lh) + ' lines');
+      if (lab.offsetParent && lab.closest('.bar') && lab.scrollWidth > lab.clientWidth + 1) over.push('bar label "' + lab.textContent + '" is cut short');
     }
     const title = document.querySelector('.top__names--card:not([hidden]) .top__title');
     if (title && title.getBoundingClientRect().width < parseFloat(getComputedStyle(title).fontSize) * 6) over.push('the card title has no room (' + Math.round(title.getBoundingClientRect().width) + ' px)');
@@ -336,6 +381,14 @@ async function mainFlow(browser, viewport) {
     check('"Make a new card" opens step 1 with one new history entry', (await hlen(page)) === h0 + 1, { before: h0, after: await hlen(page) });
     const head = await page.evaluate(() => ({ eyebrow: document.querySelector('.stephead__eyebrow').textContent, h1: document.querySelector('h1').textContent }));
     check('step header "Step 1 of 7" and "The couple"', /step 1 of 7/i.test(head.eyebrow) && head.h1 === 'The couple', head);
+    const ask = await page.evaluate(() => ({
+      checked: [...document.querySelectorAll('fieldset[data-field="sender"] input')].filter((i) => i.checked).length,
+      msg: document.querySelector('fieldset[data-field="sender"] .group__msg').textContent,
+    }));
+    check('FAM-15 a new card asks who is sending it (nothing shown as chosen yet)', ask.checked === 0 && ask.msg === 'Please tap the family that is sending this card.', ask);
+    const hints = await page.evaluate(() => ['bride.father', 'groom.father', 'bride.mother', 'groom.mother']
+      .map((f) => document.querySelector('[data-field="' + f + '"]').closest('.field').querySelector('.field__hint').textContent));
+    check('FAM-21 each family has its own example names', hints[0] !== hints[1] && hints[2] !== hints[3] && /Gupta/.test(hints[1] + hints[3]), hints);
     const cards = await readCards(page);
     cardA = cards.length === 1 ? cards[0].id : null;
     check('the new card is saved on the phone at once', cards.length === 1 && cards[0].state.app === 'wedding-card-maker', cards.length);
@@ -459,8 +512,16 @@ async function mainFlow(browser, viewport) {
     check('visibility note', rsvp.note === 'This number will be visible to everyone who has the link.', rsvp.note);
     await fill(page, 'rsvp.whatsapp', '12345');
     await page.press(sel('rsvp.whatsapp'), 'Tab');
-    const bad = await msgOf(page, 'rsvp.whatsapp');
+    const bad = await waitMsg(page, 'rsvp.whatsapp', /10 digits/);
     check('a wrong number explains the format', /10 digits, like 98765 43210/.test(bad), bad);
+    // ENG-2: a wrong number is not on the card, but what was typed stays (with its message) when the
+    // step is drawn again — here by choosing a time zone
+    await page.selectOption(sel('wedding.timeZone'), 'Asia/Dubai');
+    await page.waitForFunction(() => document.querySelector('[data-field="rsvp.code"]').value === '91');
+    const kept = { value: await valueOf(page, 'rsvp.whatsapp'), msg: await msgOf(page, 'rsvp.whatsapp'), stored: (await currentState(page)).rsvp.whatsapp };
+    check('ENG-2 a wrong number stays in the field with its message after the step is drawn again (not on the card)',
+      kept.value === '12345' && /10 digits/.test(kept.msg) && kept.stored === '', kept);
+    await page.selectOption(sel('wedding.timeZone'), 'Asia/Kolkata');
     await fill(page, 'rsvp.whatsapp', '098765 43210');
     await page.press(sel('rsvp.whatsapp'), 'Tab');
     await waitSaved(page);
@@ -483,6 +544,11 @@ async function mainFlow(browser, viewport) {
     await page.waitForFunction(() => document.querySelectorAll('.event').length === 3);
     let order = await page.$$eval('.event__title', (t) => t.map((x) => x.textContent));
     check('quick-add puts Haldi and Mehndi before the Wedding', JSON.stringify(order) === JSON.stringify(['Haldi', 'Mehndi', 'Wedding']), order);
+    const whenLines = await page.$$eval('.event__when', (e) => e.map((x) => x.textContent));
+    check('FAM-5/ENG-3 a function without a date says so — never another function’s date',
+      whenLines[0] === 'Date not fixed yet' && whenLines[1] === 'Date not fixed yet' && whenLines[2] === 'Sun 14 Feb · 7:30 PM onwards', whenLines);
+    const pics = await page.$$eval('.event fieldset[data-field$=".icon"]', (f) => f.map((x) => x.getBoundingClientRect().height));
+    check('FAM-19 the 8 pictures are folded away under "Change the picture"', pics.length === 3 && pics.every((x) => x === 0), pics);
     const st0 = await currentState(page);
     const idx = (name) => st0.events.findIndex((e) => e.name === name);
     const haldi = idx('Haldi');
@@ -498,6 +564,7 @@ async function mainFlow(browser, viewport) {
     await page.waitForSelector(sel('events.' + mehndi + '.venue'));
     await fill(page, 'events.' + mehndi + '.venue', 'Hotel Kanha, Link Road');
     await fill(page, 'events.' + mehndi + '.mapUrl', 'https://maps.app.goo.gl/Mehndi123');
+    await page.click('[data-event="' + st0.events[mehndi].id + '"] .disclosure--picture .disclosure__btn');
     await page.click(radio('fieldset[data-field="events.' + mehndi + '.icon"]', 'sangeet'));
     const dayNote = await page.textContent('[data-event="' + st0.events[haldi].id + '"] .shownas--aside');
     check('"Wedding: Sun 14 Feb" beside the date', dayNote === 'Wedding: Sun 14 Feb', dayNote);
@@ -505,8 +572,10 @@ async function mainFlow(browser, viewport) {
     order = await page.$$eval('.event__title', (t) => t.map((x) => x.textContent));
     const tools = await page.evaluate(() => [...document.querySelectorAll('.event')].map((e) => ({
       up: !!e.querySelector('[id$="-up"]'), down: !!e.querySelector('[id$="-down"]'),
+      words: [...e.querySelectorAll('[id$="-up"], [id$="-down"]')].map((b) => b.innerText.trim()),
     })));
     check('move buttons only between functions of the same day', tools[0].down && !tools[0].up && tools[1].up && !tools[1].down && !tools[2].up && !tools[2].down, { order, tools });
+    check('FAM-11 the move buttons say "Move up" / "Move down" in words', tools[0].words[0] === 'Move down' && tools[1].words[0] === 'Move up', tools);
     await page.click('#ev-' + st0.events[mehndi].id + '-up');
     await page.waitForFunction(() => document.querySelector('.event__title').textContent === 'Mehndi');
     check('"Move up" puts Mehndi before Haldi', true);
@@ -612,7 +681,7 @@ async function mainFlow(browser, viewport) {
     const mi = st.events.findIndex((e) => e.name === 'Mehndi');
     await fill(page, 'events.' + mi + '.mapUrl', 'https://example.com/our-mehndi');
     await page.press(sel('events.' + mi + '.mapUrl'), 'Tab');
-    const inline = await page.$eval(sel('events.' + mi + '.mapUrl'), (el) => el.closest('.field').querySelector('.field__msg').textContent);
+    const inline = await waitMsg(page, 'events.' + mi + '.mapUrl', /look like a Google Maps/);
     check('an inline message for a link that is not a map link', /doesn’t look like a Google Maps/.test(inline), inline);
     await goStep(page, 'design');
     await page.waitForSelector('.stephead__fix:not([hidden])');
@@ -757,7 +826,9 @@ async function mainFlow(browser, viewport) {
     await page.click('.top__cards');
     await page.waitForSelector('html[data-view="home"] .cardtile');
     const tiles = await page.$$eval('.cardtile', (t) => t.map((x) => ({ id: x.dataset.card, title: x.querySelector('.cardtile__title').textContent, meta: x.querySelector('.cardtile__meta').textContent })));
-    check('one card, open now, with its title and "Last edited"', tiles.length === 1 && tiles[0].id === cardA && tiles[0].title === BRIDE + ' & ' + GROOM + " (bride's side)" && /Last edited/.test(tiles[0].meta) && /Open now/.test(tiles[0].meta), tiles);
+    check('one card, open now, with its title, "Last edited" and "This card is open" (FAM-14: not the command-like "Open now")',
+      tiles.length === 1 && tiles[0].id === cardA && tiles[0].title === BRIDE + ' & ' + GROOM + " (bride's side)" && /Last edited/.test(tiles[0].meta)
+      && /This card is open/.test(tiles[0].meta) && !/Open now/.test(tiles[0].meta), tiles);
     await page.click('[data-action="other-family"]');
     await waitStep(page, 'couple');
     const other = await page.evaluate(() => ({
@@ -768,8 +839,17 @@ async function mainFlow(browser, viewport) {
     check('the other family’s card: groom’s family, groom first', other.sender === 'groom' && other.order === 'groom-first' && other.title === GROOM + ' & ' + BRIDE + " (groom's side)", other);
     await page.click('.top__cards');
     await page.waitForFunction(() => document.querySelectorAll('.cardtile').length === 2);
-    const note = await page.textContent('.home__switch');
-    check('the switching note names the open card', note === 'This opens a different card. “' + GROOM + ' & ' + BRIDE + " (groom's side)” stays saved on this phone.", note);
+    const note = await page.evaluate(() => [...document.querySelectorAll('.cardtile')].map((t) => ({
+      open: t.classList.contains('is-open'), note: (t.querySelector('.cardtile__note') || { textContent: null }).textContent,
+    })));
+    const otherTile = note.find((n) => !n.open);
+    check('FAM-14 the switching note sits with the other card’s "Open" and names the open card',
+      !!otherTile && otherTile.note === 'This opens a different card. “' + GROOM + ' & ' + BRIDE + " (groom's side)” stays saved on this phone." && note.find((n) => n.open).note === null, note);
+    const estimates = await page.evaluate(async () => {
+      const { S } = await import(new URL('builder/strings.js', document.baseURI).href);
+      return [S.home.ready, S.home.empty];
+    });
+    check('FAM-14 one time estimate on "My cards" ("about 10 minutes")', estimates.every((t) => /about 10 minutes/.test(t)), estimates);
     await shot(page, tag + '-home-two-cards');
     await page.click('[data-action="open"][data-card="' + cardA + '"]');
     await page.waitForSelector('html[data-view="step"]');
@@ -785,6 +865,7 @@ async function mainFlow(browser, viewport) {
     await page.click('.undo__btn');
     await page.waitForFunction(() => document.querySelectorAll('.cardtile').length === 2);
     check('Undo brings it back', true);
+    await sleep(750);                    // a second Remove within 0.7 s counts as a shaky double tap (FAM-1)
     await page.click('[data-action="remove"][data-card="' + cardB + '"]');
     await page.waitForSelector('.undo__bar');
     await page.click('.undo__close');
@@ -921,8 +1002,13 @@ async function desktopPreview(page) {
   check('the next picture loads behind it: visibility:hidden at full size, never display:none', flick.hiddenBack > 0 && !flick.bad.some((b) => /back frame/.test(b)), { hiddenBack: flick.hiddenBack });
   const lastOut = await page.evaluate(() => window.__wcmOut.slice(-1)[0]);
   check('re-renders keep the scroll position (scrollY 1500, no anchor)', lastOut.anchor === '' && lastOut.scrollY === 1500 && Math.abs(f.y - 1500) <= 2, { lastOut, y: f.y });
-  const quick = await page.evaluate(() => window.__wcmOut.length);
-  check('typing quickly is coalesced (fewer renders than key presses)', true, quick);
+  // ENG-14: twelve key presses 60 ms apart (faster than the 600 ms pause) make one render, two at most
+  const n0 = await page.evaluate(() => window.__wcmOut.length);
+  await page.type(sel('bride.father'), ' Sharma Ji', { delay: 60 });
+  f = await waitFront(page, f.id);
+  await sleep(900);
+  const quick = (await page.evaluate(() => window.__wcmOut.length)) - n0;
+  check('typing quickly is coalesced: 10 key presses → at most 2 renders', quick >= 1 && quick <= 2, quick);
   // stale and foreign messages are ignored
   frame = await frontFrame(page);
   const before = await page.evaluate(() => window.__wcmOut.length);
@@ -951,7 +1037,8 @@ async function desktopPreview(page) {
   await sleep(200);
   const frames = await page.evaluate(() => [...document.querySelectorAll('.side .pv__frame')].map((x) => ({ front: x.classList.contains('is-front'), id: x.getAttribute('data-preview-id'), name: x.name })));
   check('old frames are retired (their song and timers stop); one fresh, named frame per load', frames.length === 1 && frames[0].front && frames[0].name === 'wcm-preview-' + frames[0].id, frames);
-  // "Watch it like a guest": its own dialog with one frame, cover and animation on, music allowed
+  // "Watch it like a guest": its own dialog with one frame, cover and animation on; the song starts
+  // only from the card's own music button (SPEC §10.9), so music is false (FAM-7/ENG-9)
   await page.click('.side__head .btn');
   await page.waitForFunction(() => {
     const fr = document.querySelector('.sheet--preview .pv__frame');
@@ -961,11 +1048,17 @@ async function desktopPreview(page) {
   const gel = await page.$('.sheet--preview .pv__frame');
   const gframe = await gel.contentFrame();
   const gate = await gframe.evaluate(() => !!document.getElementById('gate') && !document.documentElement.classList.contains('wcm-still'));
-  check('"Watch it like a guest": cover true, animate true, music true; the cover is shown', guest.cover === true && guest.animate === true && guest.music === true && gate, guest);
+  check('FAM-7/ENG-9 "Watch it like a guest": cover true, animate true, music false; the cover is shown', guest.cover === true && guest.animate === true && guest.music === false && gate, guest);
   await sleep(600);
   await shot(page, 'desktop-dialog-guest');
+  // ENG-13: after a click on the card the keys go to its frame — Escape still closes the dialog
+  const gbox = await gel.boundingBox();
+  await page.mouse.click(gbox.x + gbox.width / 2, gbox.y + 60);
+  await sleep(200);
+  const inFrame = await page.evaluate(() => document.activeElement && document.activeElement.tagName);
   await page.keyboard.press('Escape');
-  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  await page.waitForFunction(() => !document.querySelector('.sheet'), null, { timeout: 5000 }).catch(() => {});
+  check('ENG-13 Escape closes the guest dialog even after a click inside the card', inFrame === 'IFRAME' && (await page.$$('.sheet')).length === 0, inFrame);
   check('closing the guest view removes its frame', (await page.$$('.sheet--preview .pv__frame')).length === 0);
   // ids are echoed: every render went to the load with the same ?preview=<n>, every message came back with it
   const ids = await page.evaluate(() => ({ out: window.__wcmOut || [], inn: window.__wcmIn || [] }));
@@ -996,6 +1089,8 @@ async function phonePreview(page) {
   check('the id of the render is the id of the load', out.id === out.frameId && (await page.evaluate(() => window.__wcmOut.length)) === n0 + 1);
   await sleep(500);
   await shot(page, 'phone-sheet-preview');
+  const iconOf = () => page.$eval('.sheet--preview .sheet__head .btn', (b) => ({ label: b.textContent.trim(), d: b.querySelector('svg path').getAttribute('d') }));
+  const before = await iconOf();
   await page.click('.sheet--preview .sheet__head .btn');
   await page.waitForFunction((n) => window.__wcmOut.length === n + 2, n0, { timeout: 15000 });
   await page.waitForFunction(() => {
@@ -1003,7 +1098,9 @@ async function phonePreview(page) {
     try { return f && f.contentDocument.getElementById('gate') && f.contentDocument.documentElement.getAttribute('data-ready') === '1'; } catch (e) { return false; }
   }, null, { timeout: 15000 });
   const guest = await page.evaluate(() => window.__wcmOut.slice(-1)[0]);
-  check('"Watch it like a guest" renders again with cover, animation and music', guest.cover === true && guest.animate === true && guest.music === true && guest.id === guest.frameId && guest.id > out.id, guest);
+  check('FAM-7/ENG-9 "Watch it like a guest" renders again with the cover and animation, music false', guest.cover === true && guest.animate === true && guest.music === false && guest.id === guest.frameId && guest.id > out.id, guest);
+  const after = await iconOf();
+  check('FAM-18 the switch changes its picture with its words (play ↔ eye)', before.label === 'Watch it like a guest' && after.label === 'Back to the quick preview' && before.d !== after.d && /^M2 12s/.test(after.d), { before, after });
   await sleep(700);
   await shot(page, 'phone-sheet-preview-guest');
   check('re-rendering the preview adds no history entries', (await hlen(page)) === h0 && (await page.evaluate(() => history.state.sheet)) === 1);
@@ -1134,8 +1231,9 @@ async function smallScreen(browser) {
     for (const s of ['couple', 'wedding', 'events', 'photos', 'music', 'design', 'share']) {
       await goStep(page, s);
       if (s === 'design') {
-        await page.click('.card--words > .disclosure > .disclosure__btn');
-        await page.click('.card--words .disclosure .disclosure .disclosure__btn');
+        // panels the family opened stay open on the next visit (ENG-11): open them only when closed
+        await openPanel(page, '.card--words > .disclosure > .disclosure__btn');
+        await openPanel(page, '.card--words .disclosure .disclosure .disclosure__btn');
       }
       await look(s + sfx);
       if (big && s === 'couple') await shot(page, 'small-200pct-couple');
@@ -1191,12 +1289,20 @@ async function extensionPoints(browser) {
   check('a home action registered at run time shows under "Other ways to start" and runs', (await page.evaluate(() => window.__ran)) === 1 && hint === 'A .zip saved earlier on this phone.', hint);
   await page.click('[data-action="new-card"]');
   await waitStep(page, 'couple');
-  // the bottom bar hides while a text field has focus (the keyboard is open), and comes back
+  // FAM-2: the bottom bar hides only while the on-screen keyboard is up. Headless Chromium has no
+  // keyboard, so it is played by making the page shorter (as older Android Chrome does)
   await page.focus(sel('bride.name'));
-  await page.waitForFunction(() => document.documentElement.classList.contains('is-typing'));
-  const hidden = await page.isHidden('.bar');
+  await sleep(150);
+  const focusOnly = await page.isVisible('.bar');
+  await page.setViewportSize({ width: PHONE.width, height: PHONE.height - 260 });
+  await page.waitForFunction(() => document.documentElement.classList.contains('is-typing'), null, { timeout: 5000 }).catch(() => {});
+  const keyboardUp = await page.isHidden('.bar');
+  await page.setViewportSize(PHONE);                          // the keyboard is put away (Android's Back), the field keeps the focus
+  await page.waitForFunction(() => !document.documentElement.classList.contains('is-typing'), null, { timeout: 5000 }).catch(() => {});
+  const stillFocused = await page.evaluate(() => document.activeElement && document.activeElement.getAttribute('data-field'));
+  check('FAM-2 the bar stays while a field merely has focus, hides while the keyboard is up, and comes back when it is put away',
+    focusOnly && keyboardUp && (await page.isVisible('.bar')) && stillFocused === 'bride.name', { focusOnly, keyboardUp, stillFocused });
   await closeKeyboard(page);
-  check('the bottom bar hides while a text field has focus', hidden && (await page.isVisible('.bar')));
   await fill(page, 'bride.name', 'Meera');
   check('app.onStateChange() hears every change', (await page.evaluate(() => window.__changes)) > 0);
   // banners
@@ -1247,17 +1353,35 @@ async function extensionPoints(browser) {
   check('Tab and Shift+Tab keep the focus inside the open sheet', outside === 0, outside);
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('.sheet'));
-  // a new Undo bar commits the previous removal at once
+  // FAM-1: removals made while the Undo bar shows join it — none loses its Undo
   const undo = await page.evaluate(async () => {
     const ui = await import(new URL('builder/ui.js', document.baseURI).href);
+    const text = () => (document.querySelector('.undo__text') || { textContent: '' }).textContent;
+    const label = () => (document.querySelector('.undo__btn .btn__label') || { textContent: '' }).textContent;
     const log = [];
-    ui.undoBar({ message: 'first', onUndo: () => log.push('undo 1'), onCommit: () => log.push('commit 1') });
-    const second = ui.undoBar({ message: 'second', onUndo: () => log.push('undo 2'), onCommit: () => log.push('commit 2') });
-    const bars = document.querySelectorAll('.undo__bar').length;
-    second.undo();
-    return { log, bars, left: document.querySelectorAll('.undo__bar').length };
+    const many = (n) => n + ' things gone.';
+    ui.undoBar({ message: 'first', kind: 't', many, onUndo: () => log.push('undo 1'), onCommit: () => log.push('commit 1') });
+    const second = ui.undoBar({ message: 'second', kind: 't', many, onUndo: () => log.push('undo 2'), onCommit: () => log.push('commit 2') });
+    const two = { text: text(), label: label(), bars: document.querySelectorAll('.undo__bar').length, log: log.slice() };
+    second.undo();                                        // its own handle: only the second one
+    const one = { text: text(), label: label(), log: log.slice() };
+    ui.undoBar({ message: 'third', kind: 't', many, onUndo: () => log.push('undo 3'), onCommit: () => log.push('commit 3') });
+    document.querySelector('.undo__btn').click();       // "Undo all": newest first
+    const all = { log: log.slice(), left: document.querySelectorAll('.undo__bar').length };
+    log.length = 0;
+    ui.undoBar({ message: 'fourth', onCommit: () => log.push('commit 4') });
+    ui.undoBar({ message: 'fifth', onCommit: () => log.push('commit 5') });
+    const mixed = text();
+    document.querySelector('.undo__close').click();     // closing commits them all, oldest first
+    return { two, one, all, mixed, closed: log.slice(), left: document.querySelectorAll('.undo__bar').length };
   });
-  check('a new Undo bar commits the previous removal; Undo undoes only its own', JSON.stringify(undo.log) === '["commit 1","undo 2"]' && undo.bars === 1 && undo.left === 0, undo);
+  check('FAM-1 a second removal joins the Undo bar ("2 things gone.", "Undo all") instead of committing the first',
+    undo.two.text === '2 things gone.' && undo.two.label === 'Undo all' && undo.two.bars === 1 && undo.two.log.length === 0, undo.two);
+  check('FAM-1 a removal’s own handle undoes only that one; the bar then shows the other again',
+    JSON.stringify(undo.one.log) === '["undo 2"]' && undo.one.text === 'first' && undo.one.label === 'Undo', undo.one);
+  check('FAM-1 "Undo all" brings every removal back, newest first; closing the bar commits them, oldest first',
+    JSON.stringify(undo.all.log) === '["undo 2","undo 3","undo 1"]' && undo.all.left === 0 && undo.mixed === '2 things removed.'
+    && JSON.stringify(undo.closed) === '["commit 4","commit 5"]' && undo.left === 0, undo);
   // problemList for UI-2's checklist
   const pl = await page.evaluate(() => {
     const list = window.__wcmApp.problemList(window.__wcmApp.problems().errors);
@@ -1294,6 +1418,578 @@ async function extensionPoints(browser) {
   check('its "Save a backup copy" button leads to the backup (the Share step until UI-2 adds one)', true);
   check('memory-only: no errors', errors2.length === 0, errors2);
   await ctx2.close();
+}
+
+/* ------------------------------------------------------------------ review fixes (FAM-n: the family review, ENG-n: the engineering review) */
+
+// the builder's extension API as window.__wcmApp (again after every page load)
+async function useApp(page) {
+  await page.evaluate(async () => { window.__wcmApp = (await import(new URL('builder/app.js', document.baseURI).href)).app; });
+}
+// a new card in a fresh browser
+async function freshCard(browser, viewport, extra = {}) {
+  const ctx = await newContext(browser, viewport, extra);
+  const page = await ctx.newPage();
+  const errors = watch(page, extra.label || ('fixes ' + viewport.width + 'x' + viewport.height));
+  await page.goto(BASE);
+  await page.waitForSelector('html[data-view="home"] .home');
+  await page.click('[data-action="new-card"]');
+  await waitStep(page, 'couple');
+  await useApp(page);
+  return { ctx, page, errors };
+}
+const appGo = async (page, step) => { await page.evaluate((s) => window.__wcmApp.go(s), step); await waitStep(page, step); };
+const whereNow = async (page) => (page.url().startsWith('about:') ? 'LEFT' : page.evaluate(() => document.documentElement.getAttribute('data-step') || document.documentElement.getAttribute('data-view')));
+async function tapTwice(page, selector, gap = 140) {
+  const box = await (await page.$(selector)).boundingBox();
+  await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  await sleep(gap);
+  await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+}
+// a real paste event carrying text (as a phone's paste does)
+async function pasteInto(page, field, text) {
+  await page.evaluate(([f, t]) => {
+    const el = document.querySelector('[data-field="' + f + '"]');
+    el.focus();
+    const dt = new DataTransfer();
+    dt.setData('text/plain', t);
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, [field, text]);
+}
+
+async function reviewFixes(browser) {
+  // FAM-1: a shaky double tap on "Remove" removes one function / one card
+  await part('FAM-1 double tap on Remove', async () => {
+    const { ctx, page, errors } = await freshCard(browser, SMALL);
+    await appGo(page, 'events');
+    for (const p of ['haldi', 'mehndi', 'sangeet', 'reception']) {
+      await page.click('.chips--add .chip[data-value="' + p + '"]');
+      await sleep(120);
+    }
+    await closeKeyboard(page);
+    const before = await page.$$eval('.event__title', (t) => t.map((x) => x.textContent));
+    const second = await page.$eval('.event:nth-of-type(2)', (e) => e.dataset.event);
+    await page.$eval('#ev-' + second + '-remove', (b) => b.scrollIntoView({ block: 'center' }));
+    await tapTwice(page, '#ev-' + second + '-remove');
+    await sleep(300);
+    const after = await page.$$eval('.event__title', (t) => t.map((x) => x.textContent));
+    check('FAM-1 a double tap on a function’s Remove removes only that function', after.length === before.length - 1 && !after.includes(before[1]), { before, after });
+    await sleep(800);
+    const third = await page.$eval('.event:nth-of-type(2)', (e) => e.dataset.event);
+    await page.click('#ev-' + third + '-remove');
+    await page.waitForFunction(() => /2 functions removed/.test((document.querySelector('.undo__text') || {}).textContent || ''));
+    await page.click('.undo__btn');
+    await page.waitForFunction((n) => document.querySelectorAll('.event').length === n, before.length);
+    const back = await page.$$eval('.event__title', (t) => t.map((x) => x.textContent));
+    check('FAM-1 two removals share one bar ("2 functions removed."); "Undo all" brings both back in place', JSON.stringify(back) === JSON.stringify(before), { before, back });
+    // cards
+    for (const name of ['Kiran', 'Asha']) {
+      await page.evaluate(() => window.__wcmApp.newCard());
+      await waitStep(page, 'couple');
+      await fill(page, 'bride.name', name);
+      await waitSaved(page);
+    }
+    await page.evaluate(() => window.__wcmApp.showHome());
+    await page.waitForFunction(() => document.querySelectorAll('.cardtile').length === 3);
+    const ids = await page.$$eval('.cardtile', (t) => t.map((x) => x.dataset.card));
+    await page.$eval('[data-action="remove"][data-card="' + ids[1] + '"]', (b) => b.scrollIntoView({ block: 'center' }));
+    await tapTwice(page, '[data-action="remove"][data-card="' + ids[1] + '"]');
+    await sleep(300);
+    const shown = await page.$$eval('.cardtile', (t) => t.map((x) => x.dataset.card));
+    await page.click('.undo__close');
+    await sleep(500);
+    const stored = (await readCards(page)).map((c) => c.id);
+    check('FAM-1 a double tap on a card’s Remove removes only that card (also after the bar closes)',
+      shown.length === 2 && !shown.includes(ids[1]) && stored.length === 2 && !stored.includes(ids[1]), { ids, shown, stored });
+    check('FAM-1: no errors', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // FAM-2: no keyboard, no hiding; a Next at the end of every step on phones
+  await part('FAM-2 the bar and the date picker', async () => {
+    const { ctx, page, errors } = await freshCard(browser, SMALL);
+    await appGo(page, 'wedding');
+    await page.focus(sel('wedding.date'));
+    await page.fill(sel('wedding.date'), '2027-02-11');
+    await page.focus(sel('wedding.time'));
+    await page.fill(sel('wedding.time'), '19:30');
+    await sleep(200);
+    const r = await page.evaluate(() => ({ focus: document.activeElement.getAttribute('data-field'), typing: document.documentElement.classList.contains('is-typing'), bar: getComputedStyle(document.querySelector('.bar')).display }));
+    check('FAM-2 picking a date or a time (a picker, no keyboard) never hides the bottom bar', r.focus === 'wedding.time' && !r.typing && r.bar !== 'none', r);
+    const end = await page.evaluate(() => {
+      const b = document.querySelector('.formnav__next');
+      return { shown: !!b && !!b.offsetParent, label: b && b.textContent.trim(), back: !!document.querySelector('.formnav__back').offsetParent };
+    });
+    check('FAM-2 phones: the step ends with "Next: Functions" in the page (reachable while the keyboard covers the bar)', end.shown && end.label === 'Next: Functions' && !end.back, end);
+    await closeKeyboard(page);
+    await navReady(page);
+    await page.click('.formnav__next');
+    await waitStep(page, 'events');
+    check('FAM-2 …and it goes to the next step', true);
+    check('FAM-2: no errors', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // FAM-3 / ENG-6: a fresh visit at a later step; the phone's Back walks back through the steps
+  await part('FAM-3 Back after a fresh visit', async () => {
+    const { ctx, page, errors } = await freshCard(browser, SMALL);
+    await appGo(page, 'design');
+    await page.goto('about:blank');
+    await page.goto(BASE);
+    await waitStep(page, 'design');
+    const trail = [];
+    for (let i = 0; i < 8 && !trail.includes('LEFT'); i++) {
+      await page.evaluate(() => history.back());
+      await sleep(450);
+      trail.push(await whereNow(page));
+    }
+    check('FAM-3/ENG-6 a card reopened at step 6: Back goes 5 → 4 → … → 1 → My cards, and only then leaves the app',
+      JSON.stringify(trail) === JSON.stringify(['music', 'photos', 'events', 'wedding', 'couple', 'home', 'LEFT']), trail);
+    await page.goto(BASE);
+    await waitStep(page, 'couple');
+    await useApp(page);
+    await appGo(page, 'events');
+    await page.goto('about:blank');
+    await page.goto(BASE);
+    await waitStep(page, 'events');
+    await useApp(page);
+    await back(page);
+    await waitStep(page, 'wedding');
+    await page.evaluate(() => history.back());
+    await sleep(450);
+    check('FAM-3 the in-app Back, then the phone’s Back: further back (couple), never forward', (await whereNow(page)) === 'couple', await whereNow(page));
+    // FAM-13: a reload with the preview open leaves no dead Back press
+    await appGo(page, 'wedding');
+    await bar(page, '.bar__preview');
+    await page.waitForFunction(() => history.state && history.state.sheet === 1);
+    await page.reload();
+    await waitStep(page, 'wedding');
+    await page.evaluate(() => history.back());
+    await sleep(450);
+    check('FAM-13 after a reload with the preview open, the first Back already goes to the previous step', (await whereNow(page)) === 'couple', await whereNow(page));
+    check('FAM-3: no errors', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // ENG-10: Forward into a blocked step goes back where it came from (no duplicate entry)
+  await part('ENG-10 a blocked step and Forward', async () => {
+    const { ctx, page, errors } = await freshCard(browser, PHONE);
+    await appGo(page, 'design');
+    await appGo(page, 'share');
+    await page.evaluate(() => history.back());
+    await waitStep(page, 'design');
+    await page.evaluate(() => window.__wcmApp.block('photos', { message: 'Photos are still being prepared.', steps: ['share'] }));
+    await page.evaluate(() => history.forward());
+    await page.waitForSelector('.toast:has-text("Photos are still being prepared")');
+    await sleep(500);
+    const s1 = await whereNow(page);
+    await page.evaluate(() => history.back());
+    await sleep(450);
+    const s2 = await whereNow(page);
+    check('ENG-10 Forward into a blocked step: its message, the same step, and the next Back moves on', s1 === 'design' && s2 === 'couple', { s1, s2 });
+    check('ENG-10: no errors', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // ENG-5: removing the open card and pressing Back keeps it (never an open card deleted underneath)
+  await part('ENG-5 remove, then Back', async () => {
+    const { ctx, page, errors } = await freshCard(browser, PHONE);
+    await fill(page, 'bride.name', 'Meera');
+    await waitSaved(page);
+    const id = await page.evaluate(() => window.__wcmApp.card.id);
+    await page.click('.top__cards');
+    await page.waitForSelector('.cardtile[data-card="' + id + '"]');
+    await page.click('[data-action="remove"][data-card="' + id + '"]');
+    await page.waitForSelector('.undo__bar');
+    await page.evaluate(() => history.back());
+    await waitStep(page, 'couple');
+    await sleep(300);
+    const r = { bar: (await page.$$('.undo__bar')).length, toast: await page.$$eval('.toast', (t) => t.map((x) => x.textContent)), stored: (await readCards(page)).map((c) => c.id) };
+    check('ENG-5 Back right after removing the open card brings it back and cancels the removal', r.bar === 0 && r.stored.includes(id) && r.toast.some((t) => /is not removed/.test(t)), r);
+    check('ENG-5: no errors', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // ENG-8: a double tap on Next moves one step
+  await part('ENG-8 double tap on Next', async () => {
+    const { ctx, page, errors } = await freshCard(browser, PHONE);
+    await appGo(page, 'wedding');
+    await navReady(page);
+    await tapTwice(page, '.bar__next', 120);
+    await sleep(500);
+    check('ENG-8 a double tap on Next moves one step (Wedding → Functions)', (await whereNow(page)) === 'events', await whereNow(page));
+    check('ENG-8: no errors', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // FAM-4 / ENG-7: a stalled Google Fonts request never stops the page; FAM-16: the slow-load box
+  await part('FAM-4 fonts and the start-up box', async () => {
+    const ctx = await newContext(browser, PHONE);
+    await ctx.route(/^https:\/\/fonts\.googleapis\.com\//, () => { /* never answers */ });
+    const page = await ctx.newPage();
+    const errors = watch(page, 'stalled fonts');
+    const t0 = Date.now();
+    page.goto(BASE).catch(() => {});
+    await page.waitForSelector('html[data-view="home"] .home', { timeout: 10000 }).catch(() => {});
+    const ms = Date.now() - t0;
+    check('FAM-4/ENG-7 with the Google Fonts request stalled, the app still starts (fallback fonts)', (await viewOf(page)) === 'home' && ms < 8000, { ms });
+    check('FAM-4: no errors', errors.length === 0, errors);
+    await ctx.close();
+    // the 15 s fallback (made to finish at once): "Still loading…" with a Reload button, not "could not start"
+    const ctx2 = await newContext(browser, PHONE);
+    await ctx2.route(/builder\/app\.js$/, () => { /* never answers */ });
+    const page2 = await ctx2.newPage();
+    page2.goto(BASE).catch(() => {});
+    await page2.waitForSelector('#bootFail', { state: 'attached' });
+    await sleep(800);
+    await page2.evaluate(() => document.getAnimations().forEach((a) => { try { a.finish(); } catch (e) { /* endless */ } }));
+    const slow = await page2.evaluate(() => {
+      const b = document.getElementById('bootFail');
+      return { vis: getComputedStyle(b).visibility, text: b.innerText, reload: !!document.getElementById('bootReload').offsetParent };
+    });
+    check('FAM-16 a load that is only slow says "Still loading…" with "Reload the page" (not "could not start")',
+      slow.vis === 'visible' && /Still loading/.test(slow.text) && !/could not start/.test(slow.text) && slow.reload, slow);
+    await shot(page2, 'phone-boot-still-loading');
+    await ctx2.close();
+    // a module that cannot be loaded: "This page could not start." at once
+    const ctx3 = await newContext(browser, PHONE);
+    await ctx3.route(/builder\/strings\.js$/, (r) => r.fulfill({ status: 404, body: 'gone' }));
+    const page3 = await ctx3.newPage();
+    const errors3 = watch(page3, 'missing module', { allowConsole: [/Failed to load resource/, /strings\.js/] });
+    await page3.goto(BASE);
+    await page3.waitForFunction(() => document.getElementById('bootFail').getAttribute('data-reason') === 'fail', null, { timeout: 5000 }).catch(() => {});
+    const fail = await page3.evaluate(() => ({ text: document.getElementById('bootFail').innerText, vis: getComputedStyle(document.getElementById('bootFail')).visibility }));
+    check('FAM-16 a module that fails to load says "This page could not start." at once, with Reload', fail.vis === 'visible' && /could not start/.test(fail.text) && /Reload the page/.test(fail.text) && !/Still loading/.test(fail.text), fail);
+    check('missing module: only the deliberate 404', errors3.every((e) => /strings\.js/.test(e)), errors3);
+    await ctx3.close();
+  });
+
+  // FAM-6: typing without a pause is saved every couple of seconds
+  await part('FAM-6 autosave while typing', async () => {
+    const { ctx, page, errors } = await freshCard(browser, PHONE);
+    await appGo(page, 'wedding');
+    await page.click(sel('venue.address'));
+    const text = 'Near Shiv Mandir, Mopka Road';
+    let mid = null;
+    for (let i = 0; i < text.length; i++) {
+      await page.keyboard.type(text[i]);
+      await sleep(200);
+      if (i === 16) mid = (await readCards(page))[0].state.venue.address;   // ≈ 3.4 s of typing, no 700 ms pause
+    }
+    check('FAM-6 a long run of typing (no pause) is saved within ~2 s, not only at the end', typeof mid === 'string' && mid.length >= 5, mid);
+    check('FAM-6: no errors', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // FAM-8, FAM-12, FAM-17, FAM-19, ENG-11, ENG-12 on a 360 × 740 phone
+  await part('FAM-8/12/17/19 ENG-11/12 small things', async () => {
+    const { ctx, page, errors } = await freshCard(browser, SMALL);
+    // FAM-17: a toast goes with its screen
+    await page.evaluate(() => window.__wcmApp.ui.toast('A note about step 1', { ms: 9000 }));
+    await navReady(page);
+    await bar(page, '.bar__next');
+    await waitStep(page, 'wedding');
+    await sleep(250);
+    check('FAM-17 a toast does not outlive the screen it was about', (await page.$$('.toast')).length === 0);
+    // FAM-12: a panel opened near the bottom edge is brought into view
+    await page.evaluate(() => {
+      const b = document.querySelector('.timeline-words .disclosure__btn');
+      window.scrollBy(0, b.getBoundingClientRect().bottom - innerHeight + 90);
+    });
+    await sleep(150);
+    await page.click('.timeline-words .disclosure__btn');
+    await sleep(300);
+    const seen = await page.evaluate(() => {
+      const r = document.querySelector('[data-field="wedding.timeText"]').getBoundingClientRect();
+      return { bottom: Math.round(r.bottom), barTop: Math.round(document.querySelector('.bar').getBoundingClientRect().top) };
+    });
+    check('FAM-12 "Change wording" opened at the bottom edge: its field is scrolled into sight above the bar', seen.bottom <= seen.barTop, seen);
+    // ENG-12: one-tap chips leave the focus alone (no keyboard)
+    await page.tap('.suggest .chip');
+    await sleep(200);
+    const chipFocus = await page.evaluate(() => ({ tag: document.activeElement.tagName, typing: document.documentElement.classList.contains('is-typing'), value: document.querySelector('[data-field="wedding.timeText"]').value }));
+    check('ENG-12 a wording chip fills the field without moving the focus into it', chipFocus.tag !== 'INPUT' && !chipFocus.typing && chipFocus.value === '8 PM onwards', chipFocus);
+    // ENG-11: a panel the family opened stays open when the step is drawn again ("Add city" has no
+    // city in it, so only the remembered choice keeps it open)
+    await page.click('.card--when .disclosure__btn:has-text("Add city")');
+    await page.click('.card--when .disclosure__btn:has-text("Wedding outside India?")');
+    await page.selectOption(sel('wedding.timeZone'), 'Asia/Dubai');
+    await sleep(300);
+    const open = await page.$$eval('.card--when .disclosure__btn', (b) => b.map((x) => x.textContent.trim() + ':' + x.getAttribute('aria-expanded')));
+    check('ENG-11 panels the family opened stay open after a change elsewhere on the step', open.every((x) => /:true$/.test(x)), open);
+    // FAM-8: a new function is scrolled into view below the sticky header
+    await appGo(page, 'events');
+    await page.click('.chips--add .chip[data-value="haldi"]');
+    await sleep(400);
+    const pos = await page.evaluate(() => ({ title: Math.round(document.querySelector('.event .event__title').getBoundingClientRect().top), header: Math.round(document.querySelector('.top').getBoundingClientRect().bottom) }));
+    check('FAM-8 a new function’s title is not hidden under the sticky header', pos.title >= pos.header, pos);
+    await closeKeyboard(page);
+    // ENG-12: the time chips of a function
+    await page.tap('.event .chip[data-value="Morning"]');
+    await sleep(200);
+    const evFocus = await page.evaluate(() => ({ tag: document.activeElement.tagName, typing: document.documentElement.classList.contains('is-typing') }));
+    check('ENG-12 a function’s time chip does not put the focus in the time field', evFocus.tag !== 'INPUT' && !evFocus.typing, evFocus);
+    // FAM-19: Fix this reaches a picture folded away
+    const idx = await page.evaluate(() => window.__wcmApp.card.state.events.findIndex((e) => e.name === 'Haldi'));
+    await page.evaluate((i) => window.__wcmApp.fix({ step: 'events', field: 'events.' + i + '.icon' }), idx);
+    await sleep(300);
+    const pic = await page.evaluate((i) => {
+      const fs = document.querySelector('[data-field="events.' + i + '.icon"]');
+      return { h: Math.round(fs.getBoundingClientRect().height), focus: document.activeElement && document.activeElement.value };
+    }, idx);
+    check('FAM-19 "Fix this" on a function’s picture opens "Change the picture" and focuses the chosen one', pic.h > 100 && pic.focus === 'haldi', pic);
+    check('small things: no errors', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // FAM-9 / FAM-20: 200 % page zoom on a 360 px phone (180 × 370) and a phone on its side (740 × 360)
+  await part('FAM-9/20 short screens', async () => {
+    for (const [vp, name] of [[{ width: 180, height: 370 }, '200 % zoom'], [{ width: 740, height: 360 }, 'landscape']]) {
+      const { ctx, page, errors } = await freshCard(browser, vp);
+      await appGo(page, 'wedding');
+      await sleep(300);
+      const r = await page.evaluate(() => {
+        const labs = [...document.querySelectorAll('.bar .btn__label')].map((l) => ({
+          t: l.textContent, lines: Math.round(l.getBoundingClientRect().height / (parseFloat(getComputedStyle(l).lineHeight) || 20)), cut: l.scrollWidth > l.clientWidth + 1,
+        }));
+        return { labs, bar: getComputedStyle(document.querySelector('.bar')).position, top: getComputedStyle(document.querySelector('.top')).position, side: document.documentElement.scrollWidth - innerWidth };
+      });
+      check('FAM-9/FAM-20 ' + name + ': the bar’s words are whole (one line, not cut), header and bar scroll with the page, no sideways scroll',
+        r.labs.length === 3 && r.labs.every((l) => l.lines === 1 && !l.cut) && r.bar === 'static' && r.top !== 'sticky' && r.side <= 1, r);
+      if (name === 'landscape') {
+        await page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
+        await sleep(200);
+        await shot(page, 'landscape-wedding-end');
+      } else {
+        await shot(page, 'zoom200-wedding-top');
+      }
+      check('FAM-9/20 ' + name + ': no errors', errors.length === 0, errors);
+      await ctx.close();
+    }
+  });
+
+  // FAM-10: a Maps share message pasted into the wrong box goes to the map link
+  await part('FAM-10 paste into the venue name', async () => {
+    const { ctx, page, errors } = await freshCard(browser, SMALL);
+    await appGo(page, 'wedding');
+    await pasteInto(page, 'venue.name', SHARE_TEXT);
+    await page.waitForSelector('.offer:not([hidden])', { timeout: 5000 }).catch(() => {});
+    const r = await page.evaluate(() => ({
+      name: document.querySelector('[data-field="venue.name"]').value, map: document.querySelector('[data-field="venue.mapUrl"]').value,
+      note: document.querySelector('[data-field="venue.name"]').closest('.field').querySelector('.field__msg').textContent,
+      offer: [...document.querySelectorAll('.offer__line')].map((x) => x.textContent),
+    }));
+    check('FAM-10 pasted into "Venue name": the link goes to "Map link" (said under the name), the words are offered for name and address',
+      r.name === '' && r.map === MAP_URL && /now in “Map link”/.test(r.note) && r.offer[0] === 'Venue name: Chawla Greens', r);
+    await page.click('[data-action="fill-venue"]');
+    await page.waitForFunction(() => document.querySelector('[data-field="venue.name"]').value === 'Chawla Greens');
+    await shot(page, 'small-wedding-pasted-into-name');
+    // the same text arriving without a paste event (a phone keyboard's clipboard suggestion types it in)
+    await fill(page, 'venue.mapUrl', '');
+    await fill(page, 'venue.address', '');
+    await fill(page, 'venue.address', SHARE_TEXT.replace(/\n/g, ' '));
+    await sleep(200);
+    const typedIn = { address: await valueOf(page, 'venue.address'), map: await valueOf(page, 'venue.mapUrl'), stored: (await currentState(page)).venue };
+    check('FAM-10 a Maps message typed into an empty "Address" by the keyboard also goes to "Map link"',
+      typedIn.address === '' && typedIn.map === MAP_URL && typedIn.stored.address === '' && typedIn.stored.mapUrl === MAP_URL, typedIn);
+    // a function's "Place"
+    await appGo(page, 'events');
+    await page.click('.chips--add .chip[data-value="mehndi"]');
+    await sleep(200);
+    const mi = await page.evaluate(() => window.__wcmApp.card.state.events.findIndex((e) => e.name === 'Mehndi'));
+    await page.click(radio('fieldset[data-field="events.' + mi + '.where"]', 'other'));
+    await page.waitForSelector(sel('events.' + mi + '.venue'));
+    await pasteInto(page, 'events.' + mi + '.venue', 'Hotel Kanha\nLink Road, Bilaspur\nhttps://maps.app.goo.gl/Mehndi123');
+    await sleep(200);
+    const p = { venue: await valueOf(page, 'events.' + mi + '.venue'), map: await valueOf(page, 'events.' + mi + '.mapUrl') };
+    check('FAM-10 pasted into a function’s "Place": the link goes to its map link, the words to the place', p.venue === 'Hotel Kanha, Link Road, Bilaspur' && p.map === 'https://maps.app.goo.gl/Mehndi123', p);
+    await fill(page, 'events.' + mi + '.mapUrl', '');
+    await fill(page, 'events.' + mi + '.venue', '');
+    await fill(page, 'events.' + mi + '.venue', 'Hotel Kanha Link Road https://maps.app.goo.gl/Mehndi456');
+    await sleep(200);
+    const q = { venue: await valueOf(page, 'events.' + mi + '.venue'), map: await valueOf(page, 'events.' + mi + '.mapUrl') };
+    check('FAM-10 …also when typed in by the keyboard (no paste event)', q.venue === 'Hotel Kanha Link Road' && q.map === 'https://maps.app.goo.gl/Mehndi456', q);
+    check('FAM-10: no errors', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // ENG-1 and ENG-2 on a laptop: dates typed with the keyboard; a wrong number and the first Next click
+  await part('ENG-1/2 keyboard dates and a wrong number', async () => {
+    const { ctx, page, errors } = await freshCard(browser, DESKTOP);
+    await appGo(page, 'wedding');
+    await page.focus(sel('wedding.date'));                     // the month part (mm/dd/yyyy here)
+    await page.keyboard.type('02142027', { delay: 60 });
+    await page.keyboard.press('Tab');
+    await sleep(300);
+    const wd = await page.evaluate(() => window.__wcmApp.card.state.wedding.date);
+    check('ENG-1 the wedding date typed with the keyboard is kept (2027-02-14)', wd === '2027-02-14', wd);
+    // ENG-2: a wrong number, then straight to Next — the first click goes through and says so
+    await page.fill(sel('rsvp.whatsapp'), '98765 4321');
+    await page.$eval('.formnav__next', (b) => b.scrollIntoView({ block: 'center' }));
+    await navReady(page);
+    await page.click('.formnav__next');
+    await sleep(400);
+    const step = await whereNow(page);
+    const toast = await page.$$eval('.toast', (t) => t.map((x) => x.textContent));
+    check('ENG-2 the first Next click after a wrong number is not swallowed, and the family is told the number is not on the card',
+      step === 'events' && toast.some((t) => /not right yet/.test(t)), { step, toast });
+    // ENG-1: a function's date typed with the keyboard (here after the wedding day, so the function
+    // must move below the Wedding), and the list is sorted again once the field is left
+    await page.click('.chips--add .chip[data-value="haldi"]');
+    await sleep(200);
+    const hi = await page.evaluate(() => window.__wcmApp.card.state.events.findIndex((e) => e.name === 'Haldi'));
+    const order0 = await page.$$eval('.event__title', (t) => t.map((x) => x.textContent));
+    await page.focus(sel('events.' + hi + '.date'));
+    await page.keyboard.type('02152027', { delay: 60 });
+    const typing = await page.evaluate((i) => ({ value: document.querySelector('[data-field="events.' + i + '.date"]').value, focus: document.activeElement.getAttribute('data-field') }), hi);
+    await page.keyboard.press('Tab');                          // to the field's own calendar button (still in the field)
+    await page.keyboard.press('Tab');                          // out of the field, to the time
+    await sleep(300);
+    const ev = await page.evaluate(() => ({
+      date: window.__wcmApp.card.state.events.find((e) => e.name === 'Haldi').date, order: [...document.querySelectorAll('.event__title')].map((t) => t.textContent),
+      focus: document.activeElement.getAttribute('data-field'),
+    }));
+    check('ENG-1 a function date typed with the keyboard is kept (2027-02-15) with the focus still in it; once the field is left the list is sorted and the focus stays on the next field',
+      typing.value === '2027-02-15' && typing.focus === 'events.' + hi + '.date' && ev.date === '2027-02-15'
+      && order0[0] === 'Haldi' && JSON.stringify(ev.order) === '["Wedding","Haldi"]' && ev.focus === 'events.' + hi + '.time', { order0, typing, ev });
+    // FAM-5/ENG-3: a Reception with no date, listed after dated functions, does not borrow their day
+    await page.click('.chips--add .chip[data-value="reception"]');
+    await sleep(200);
+    const rec = await page.evaluate(() => [...document.querySelectorAll('.event')].map((e) => e.querySelector('.event__title').textContent + ': ' + e.querySelector('.event__when').textContent));
+    check('FAM-5/ENG-3 an undated Reception after dated functions says "Date not fixed yet" (not the day before it)',
+      rec.includes('Reception: Date not fixed yet') && rec.includes('Haldi: Mon 15 Feb') && rec.includes('Wedding: Sun 14 Feb'), rec);
+    // back on step 2: the typed number is still there with its message
+    await appGo(page, 'wedding');
+    const kept = { value: await valueOf(page, 'rsvp.whatsapp'), msg: await msgOf(page, 'rsvp.whatsapp') };
+    check('ENG-2 back on step 2 the wrong number is still in the field with its message', kept.value === '98765 4321' && /check the number/.test(kept.msg), kept);
+    // words typed into "Map link" survive the step being drawn again
+    await page.fill(sel('venue.mapUrl'), 'near Chawla Greens, Mopka');
+    await page.click('.card--when .disclosure__btn:has-text("Wedding outside India?")');
+    await page.selectOption(sel('wedding.timeZone'), 'Asia/Dubai');
+    await sleep(300);
+    check('ENG-2 words typed into "Map link" are not wiped when the step is drawn again', (await valueOf(page, 'venue.mapUrl')) === 'near Chawla Greens, Mopka');
+    check('ENG-1/2: no errors', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // ENG-4: two tabs with the same card
+  await part('ENG-4 two tabs', async () => {
+    const ctx = await newContext(browser, PHONE);
+    const a = await ctx.newPage();
+    const errA = watch(a, 'tab A');
+    await a.goto(BASE);
+    await a.waitForSelector('html[data-view="home"] .home');
+    await a.click('[data-action="new-card"]');
+    await waitStep(a, 'couple');
+    await a.evaluate(async () => { window.__wcmApp = (await import(new URL('builder/app.js', document.baseURI).href)).app; });
+    const b = await ctx.newPage();
+    const errB = watch(b, 'tab B');
+    await b.goto(BASE);
+    await waitStep(b, 'couple');
+    await b.evaluate(async () => { window.__wcmApp = (await import(new URL('builder/app.js', document.baseURI).href)).app; });
+    await fill(a, 'bride.name', 'Aditi');
+    await waitSaved(a);
+    await b.waitForFunction(() => document.querySelector('[data-field="bride.name"]').value === 'Aditi', null, { timeout: 5000 }).catch(() => {});
+    check('ENG-4 a tab with nothing unsaved shows what another tab saved', (await valueOf(b, 'bride.name')) === 'Aditi');
+    await fill(b, 'groom.name', 'Vikas');
+    await waitSaved(b);
+    let st = (await readCards(b))[0].state;
+    check('ENG-4 …so its own next save keeps the other tab’s words', st.bride.name === 'Aditi' && st.groom.name === 'Vikas', { bride: st.bride.name, groom: st.groom.name });
+    // both changed at once: the tab that has unsaved changes stops and asks
+    await a.waitForFunction(() => document.querySelector('[data-field="groom.name"]').value === 'Vikas', null, { timeout: 5000 }).catch(() => {});
+    await fill(b, 'groom.father', 'Suresh Gupta');                 // not saved yet (700 ms)
+    await fill(a, 'bride.father', 'Rajesh Sharma');
+    await a.evaluate(() => window.__wcmApp.saveNow());
+    await b.waitForSelector('[data-banner="other-tab"]', { timeout: 5000 }).catch(() => {});
+    await sleep(900);
+    st = (await readCards(b))[0].state;
+    const asked = { banner: (await b.$$('[data-banner="other-tab"]')).length, save: await b.evaluate(() => document.documentElement.getAttribute('data-save')), father: st.bride.father, gfather: st.groom.father };
+    check('ENG-4 a tab with unsaved changes does not overwrite the other tab’s save: it stops and asks which version to keep',
+      asked.banner === 1 && asked.save === 'conflict' && asked.father === 'Rajesh Sharma' && asked.gfather === '', asked);
+    await shot(b, 'phone-banner-other-tab');
+    await b.click('[data-banner="other-tab"] .btn:has-text("Show the other version")');
+    await b.waitForFunction(() => document.querySelector('[data-field="bride.father"]').value === 'Rajesh Sharma', null, { timeout: 5000 }).catch(() => {});
+    check('ENG-4 "Show the other version" shows the saved card and saving goes on', (await valueOf(b, 'bride.father')) === 'Rajesh Sharma'
+      && (await b.$$('[data-banner="other-tab"]')).length === 0 && (await b.evaluate(() => document.documentElement.getAttribute('data-save'))) === 'saved');
+    check('ENG-4: no errors', errA.length === 0 && errB.length === 0, errA.concat(errB));
+    await ctx.close();
+  });
+
+  // ENG-14: hostile text in every text field of steps 1–3 and 6 stays text (builder and preview); no frame leak
+  await part('ENG-14 hostile text everywhere', async () => {
+    const { ctx, page, errors } = await freshCard(browser, DESKTOP);
+    const PAY = HOSTILE + '</script>‮';
+    const fillAll = async () => page.evaluate((pay) => {
+      const done = [];
+      for (const el of document.querySelectorAll('#form input[type="text"][data-field], #form input[type="tel"][data-field], #form textarea[data-field]')) {
+        if (!el.offsetParent) continue;
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, pay);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        done.push(el.getAttribute('data-field'));
+      }
+      return done;
+    }, PAY);
+    const filled = [];
+    await page.click('.card--bride .disclosure__btn');
+    await page.click('.card--groom .disclosure__btn');
+    await page.click(radio('.card--blessing', 'custom'));
+    await page.waitForSelector('.card--blessing input' + sel('invocation'));
+    filled.push(...await fillAll());
+    await appGo(page, 'wedding');
+    await page.click('.card--when .disclosure__btn:has-text("Change wording")');
+    await page.click('.card--when .disclosure__btn:has-text("Add city")');
+    filled.push(...await fillAll());
+    await appGo(page, 'events');
+    await page.click('.chips--add .chip[data-value="other"]');
+    await sleep(200);
+    const oi = await page.evaluate(() => window.__wcmApp.card.state.events.findIndex((e) => !e.linked));
+    await page.click(radio('fieldset[data-field="events.' + oi + '.where"]', 'other'));
+    await page.waitForSelector(sel('events.' + oi + '.venue'));
+    filled.push(...await fillAll());
+    await appGo(page, 'design');
+    await page.click(radio('.card--cover', 'custom'));
+    await page.waitForSelector('.card--cover input' + sel('blessing'));
+    await page.click('.card--words > .disclosure > .disclosure__btn');
+    await page.click('.card--words .disclosure .disclosure .disclosure__btn');
+    filled.push(...await fillAll());
+    await waitSaved(page);
+    const was = (await frontInfo(page)) ? (await frontInfo(page)).id : 0;
+    await page.evaluate(() => window.__wcmApp.refreshPreview());
+    await waitFront(page, was);
+    const frame = await frontFrame(page);
+    const inCard = await frame.evaluate((pay) => ({ imgs: document.querySelectorAll('img[src="x"]').length, scripts: document.scripts.length, names: document.getElementById('heroNames').textContent.includes(pay.slice(0, 20)) }), PAY);
+    const inBuilder = await page.evaluate(() => ({ imgs: document.querySelectorAll('img[src="x"]').length, title: document.querySelector('.top__names--card .top__title').textContent }));
+    check('ENG-14 hostile text typed into all ' + filled.length + ' text fields of steps 1–3 and 6 stays text in the builder',
+      filled.length >= 40 && inBuilder.imgs === 0 && inBuilder.title.includes(HOSTILE), { n: filled.length, inBuilder });
+    check('ENG-14 …and in the preview (no image or script made from it)', inCard.imgs === 0 && inCard.names, inCard);
+    // no frame leak: a dozen renders later the page holds about as many documents as before
+    const cdp = await ctx.newCDPSession(page);
+    const docs = async () => {
+      await cdp.send('HeapProfiler.collectGarbage');
+      await sleep(100);
+      await cdp.send('HeapProfiler.collectGarbage');
+      return (await cdp.send('Memory.getDOMCounters')).documents;
+    };
+    const d0 = await docs();
+    let fid = (await frontInfo(page)).id;
+    for (let i = 0; i < 12; i++) {
+      await page.click('.toggle__row:has(' + sel('effects.petals') + ')');
+      fid = (await waitFront(page, fid)).id;
+    }
+    await sleep(400);
+    const d1 = await docs();
+    check('ENG-14 no retired preview frame stays in memory (documents before/after 12 renders)', d1 - d0 <= 2, { before: d0, after: d1 });
+    check('ENG-14: no errors, dialogs or requests made from the hostile text', errors.length === 0, errors);
+    await ctx.close();
+  });
+
+  // ENG-15: month and weekday names live in strings.js only
+  {
+    const src = ['builder/app.js', 'builder/steps/functions.js'].map((f) => fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\n');
+    check('ENG-15 month and weekday names come from strings.js (S.time), not from app.js or functions.js', !/'Jan', 'Feb'/.test(src) && !/'Sun', 'Mon'/.test(src) && /S\.time\.monthsShort/.test(src));
+  }
 }
 
 /* ------------------------------------------------------------------ the app at /card-maker/ (static hosting) */
@@ -1350,15 +2046,22 @@ async function nestedBase(browser) {
     servers.push(await serve(ROOT, PORT));
     servers.push(await serve(REPO, PORT + 1));
     browser = await chromium.launch();
-    console.log('UI-1 tests on ' + BASE + ' and ' + NESTED + ' (screenshots: ' + SHOTS + ')');
-    await mainFlow(browser, PHONE);
-    await mainFlow(browser, DESKTOP);
-    group = 'boot';
-    await bootChecks(browser);
-    group = '360px';
-    await part('360px', () => smallScreen(browser));
-    await part('extension points', () => extensionPoints(browser));
-    await part('/card-maker/', () => nestedBase(browser));
+    console.log('UI-1 tests on ' + BASE + ' and ' + NESTED + ' (screenshots: ' + SHOTS + ')' + (ONLY.length ? ' — only ' + ONLY.join(', ') : ''));
+    if (runs('main')) {
+      await mainFlow(browser, PHONE);
+      await mainFlow(browser, DESKTOP);
+    }
+    if (runs('boot')) {
+      group = 'boot';
+      await bootChecks(browser);
+    }
+    if (runs('small')) {
+      group = '360px';
+      await part('360px', () => smallScreen(browser));
+    }
+    if (runs('extensions')) await part('extension points', () => extensionPoints(browser));
+    if (runs('nested')) await part('/card-maker/', () => nestedBase(browser));
+    if (runs('fixes')) await reviewFixes(browser);
   } catch (e) {
     check('test run', false, String((e && e.stack) || e));
   } finally {

@@ -5,8 +5,8 @@
    API (all exported; steps reach them as ctx.ui):
    ── basics
      icon(name, {size}) → <svg>          names: ICON_NAMES (back, next, close, check, eye, cards,
-                                         plus, up, down, trash, map, phone, edit, undo, warn, info,
-                                         chev, copy, play, star, cloud, spark)
+                                         plus, up, down, arrowUp, arrowDown, trash, map, phone, edit,
+                                         undo, warn, info, chev, copy, play, star, cloud, spark)
      eventIcon(id, {size}) → <svg>       the card's own function pictures (haldi, mehndi, …, lotus)
      button(label, {kind, icon, iconEnd, onClick, disabled, size, attrs}) → <button>
                                          kind: 'primary' | 'secondary' | 'quiet' | 'danger' | 'link'
@@ -19,14 +19,19 @@
             onInput(value, ev), onChange(value, ev)})
                                          `field` = the state path (data-field, see focusField);
                                          `max` = limit in code points, shown as "12 / 40" when near.
+                                         onChange runs through afterPress (below), so a message it
+                                         shows never moves a button away from under the finger.
      textarea(opts)                      field() with multiline: true
      select({label, hint, options:[{value,label}], value, field, onChange}) → {el, select, …}
      choices({legend, hint, options:[{value,label,hint,picture,lang}], value, field, onChange,
               variant: 'cards'|'grid'|'pills'|'list', columns}) → {el, set(value), value}
      toggle({label, hint, checked, field, onChange}) → {el, input}
      chips({label, items:[{value,label,disabled}], onPick(value)}) → <div class="chips">
-     disclosure({label, open, content, onToggle, className}) → {el, panel, setOpen(bool)}
-                                         a panel opens itself on the bubbling 'wcm:reveal' event
+     disclosure({label, open, content, onToggle, className, key}) → {el, panel, setOpen(bool)}
+                                         a panel opens itself on the bubbling 'wcm:reveal' event;
+                                         with a `key` (include the card id) the family's open/closed
+                                         choice is remembered when the step is drawn again; a panel
+                                         opened by its button is scrolled into view
      filePicker({label, accept, multiple, onFiles(files), kind, icon}) → {el, input, open()}
      progress({label}) → {el, set(fraction, text), done()}   (aria-live text + role=progressbar)
    ── layers
@@ -41,11 +46,23 @@
      closeTopSheet({fromHistory}) · closeAllSheets({fromHistory})
      confirm({title, message, confirmLabel, cancelLabel, danger, extra}) → Promise<boolean>
      alert(message, {title}) → Promise<void>
-     toast(message, {tone, ms}) — short note at the bottom (role=status)
+     toast(message, {tone, ms}) — short note at the bottom (role=status) · clearToasts() (the app
+                                         calls it when the screen changes, so a note never outlives it)
      announce(text) — screen-reader-only live message
-     undoBar({message, onUndo, onCommit, ms = 8000}) → {commit(), undo()}
-                                         the removal is committed only when the bar closes; a new
-                                         undo bar commits the previous one at once
+     undoBar({message, onUndo, onCommit, ms = 8000, kind, many(n)}) → {commit(), undo()}
+                                         a removal is committed only when the bar closes. Removals made
+                                         while the bar shows join it ("2 functions removed" with
+                                         many(n) when all have the same `kind`) and every one keeps its
+                                         Undo: "Undo all" brings them back newest first; the bar closes
+                                         ~8 s after the newest one and then commits them oldest first.
+                                         The returned handle commits or undoes only its own removal.
+   ── taps
+     afterPress(fn)                      runs fn once the tap or click in progress has ended (its
+                                         click delivered), else on the next turn: for work started by a
+                                         blur or change that would re-draw or move the page under the
+                                         finger (a swallowed tap)
+     quietTap(key, ms = 700) → boolean   false for a second tap of the same kind within `ms` (a shaky
+                                         double tap on Remove or Next must act once)
    ── "Fix this"
      focusField(root, path, message) → boolean
                                          THE CONVENTION: every control carries data-field="<state
@@ -70,6 +87,87 @@ export function uid(prefix = 'x') {
 }
 
 /* =====================================================================
+   Taps: "after this tap" and the double-tap guard
+   ===================================================================== */
+
+// A tap runs pointerdown → (focus leaves a field: blur, change) → pointerup → click. Work that a blur
+// or change starts (drawing the step again, a message that pushes the page down) must wait for the
+// click, or the button under the finger moves away and the tap is lost. On touch screens the click
+// comes from a separate "tap" after pointerup, so a press ends at the click (or soon after the last
+// pointerup/mouseup when no click follows: a scroll, a drag).
+let pressing = false;
+let pressTimer = 0;
+let pressBound = false;
+const afterPressQueue = [];
+const PRESS_SAFETY_MS = 1500;      // a press never holds work back longer than this
+const PRESS_NO_CLICK_MS = 400;     // after the finger lifts, a click normally follows at once
+
+function runAfterPress() {
+  if (pressing) return;
+  while (afterPressQueue.length) {
+    const fn = afterPressQueue.shift();
+    try { fn(); } catch (e) { setTimeout(() => { throw e; }); }
+  }
+}
+
+function endPress() {
+  clearTimeout(pressTimer);
+  pressing = false;
+  if (afterPressQueue.length) setTimeout(runAfterPress, 0);      // after the click's own handlers
+}
+
+function bindPress() {
+  if (pressBound || typeof document === 'undefined') return;
+  pressBound = true;
+  const start = () => {
+    clearTimeout(pressTimer);
+    pressing = true;
+    pressTimer = setTimeout(endPress, PRESS_SAFETY_MS);
+  };
+  const lifted = () => {
+    if (!pressing) return;
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(endPress, PRESS_NO_CLICK_MS);
+  };
+  document.addEventListener('pointerdown', start, true);
+  document.addEventListener('mousedown', start, true);
+  document.addEventListener('pointerup', lifted, true);
+  document.addEventListener('pointercancel', lifted, true);
+  document.addEventListener('mouseup', lifted, true);
+  document.addEventListener('click', () => { if (pressing) endPress(); }, true);
+}
+if (typeof document !== 'undefined') bindPress();
+
+/**
+ * Runs `fn` once the tap or click in progress has ended (after its click was delivered), or on
+ * the next turn of the event loop when no tap is in progress. Use it for work started by a blur or
+ * change that would draw the step again or move things on the page.
+ * @param {Function} fn
+ */
+export function afterPress(fn) {
+  if (typeof fn !== 'function') return;
+  bindPress();
+  afterPressQueue.push(fn);
+  if (!pressing) setTimeout(runAfterPress, 0);
+}
+
+const quietUntil = new Map();
+/**
+ * The double-tap guard: true when an action of this kind may run now, false when one ran less
+ * than `ms` ago (a shaky double tap on "Remove" or "Next" must act once, even when the list has
+ * moved and another button is now under the finger).
+ * @param {string} key the kind of action, e.g. 'remove', 'nav'
+ * @param {number} [ms=700]
+ * @returns {boolean}
+ */
+export function quietTap(key, ms = 700) {
+  const now = Date.now();
+  if ((quietUntil.get(key) || 0) > now) return false;
+  quietUntil.set(key, now + Math.max(0, +ms || 0));
+  return true;
+}
+
+/* =====================================================================
    Icons (static drawings — never user data)
    ===================================================================== */
 
@@ -80,6 +178,8 @@ const ICONS = {
   chev: [P('M6 9l6 6 6-6')],
   up: [P('M6 15l6-6 6 6')],
   down: [P('M6 9l6 6 6-6')],
+  arrowUp: [P('M12 19V5'), P('M6 11l6-6 6 6')],
+  arrowDown: [P('M12 5v14'), P('M6 13l6 6 6-6')],
   close: [P('M6 6l12 12M18 6L6 18')],
   check: [P('M5 12.5l4.5 4.5L19 7.5')],
   plus: [P('M12 5v14M5 12h14')],
@@ -390,7 +490,14 @@ export function field(o = {}) {
     updateCount();
     if (typeof o.onInput === 'function') o.onInput(input.value, ev);
   });
-  if (typeof o.onChange === 'function') input.addEventListener('change', (ev) => o.onChange(input.value, ev));
+  // a change is reported when the field is left — often by the tap that is about to press a button
+  // below it: anything onChange shows or draws waits until that tap has landed
+  if (typeof o.onChange === 'function') {
+    input.addEventListener('change', (ev) => {
+      const value = input.value;
+      afterPress(() => o.onChange(value, ev));
+    });
+  }
 
   return {
     el,
@@ -535,29 +642,47 @@ export function chips(o = {}) {
   return el;
 }
 
+// open/closed choices the family made, by disclosure key, for this page session
+const disclosureMemory = new Map();
+
 /**
  * A button that shows or hides a panel ("Add city", "Write the parents line myself"…).
  * The content is built at once (so "Fix this" can find fields inside); the panel opens itself
  * when a 'wcm:reveal' event bubbles up from inside it.
+ * With a `key` (make it unique per card, e.g. cardId + '/bride.parentsLine'), the family's own
+ * open/closed choice wins over `open` when the step is drawn again (a change elsewhere on the
+ * step never folds away a panel they opened). A panel opened with its button is scrolled into
+ * view, so opening one near the bottom of the screen visibly does something.
  * @param {{label: string, open?: boolean, content?: Node|Node[], onToggle?: Function, className?: string,
- *          icon?: string}} o
+ *          icon?: string, key?: string}} o
  * @returns {{el: HTMLElement, panel: HTMLElement, button: HTMLButtonElement, setOpen: Function, open: boolean}}
  */
 export function disclosure(o = {}) {
+  const key = typeof o.key === 'string' && o.key ? o.key : null;
+  const startOpen = key && disclosureMemory.has(key) ? disclosureMemory.get(key) : !!o.open;
   const panelId = uid('d');
-  const btn = h('button', { type: 'button', class: 'disclosure__btn', 'aria-expanded': String(!!o.open), 'aria-controls': panelId },
+  const btn = h('button', { type: 'button', class: 'disclosure__btn', 'aria-expanded': String(startOpen), 'aria-controls': panelId },
     icon(o.icon || 'chev', { className: 'disclosure__chev' }), h('span', o.label));
-  const panel = h('div', { id: panelId, class: 'disclosure__panel', hidden: !o.open }, o.content || null);
-  const el = h('div', { class: ['disclosure', o.open ? 'is-open' : '', o.className] }, btn, panel);
+  const panel = h('div', { id: panelId, class: 'disclosure__panel', hidden: !startOpen }, o.content || null);
+  const el = h('div', { class: ['disclosure', startOpen ? 'is-open' : '', o.className] }, btn, panel);
   const setOpen = (v) => {
     const open = !!v;
     if (open === !panel.hidden) return;
     panel.hidden = !open;
     btn.setAttribute('aria-expanded', String(open));
     el.classList.toggle('is-open', open);
+    if (key) disclosureMemory.set(key, open);
     if (typeof o.onToggle === 'function') o.onToggle(open);
   };
-  btn.addEventListener('click', () => setOpen(panel.hidden));
+  btn.addEventListener('click', () => {
+    setOpen(panel.hidden);
+    if (panel.hidden) return;
+    // nearest: nothing moves when it is already in sight; otherwise as little as needed
+    requestAnimationFrame(() => {
+      if (!el.isConnected || panel.hidden) return;
+      try { el.scrollIntoView({ block: 'nearest', behavior: 'auto' }); } catch (e) { el.scrollIntoView(false); }
+    });
+  });
   panel.addEventListener('wcm:reveal', () => setOpen(true));
   return { el, panel, button: btn, setOpen, get open() { return !panel.hidden; } };
 }
@@ -857,6 +982,14 @@ export function toast(message, { tone = 'info', ms = 4200 } = {}) {
   return { close };
 }
 
+/**
+ * Removes every toast at once. The app calls it when the screen changes (another step, another
+ * card, "My cards"), so a note never outlives the screen it was about. The Undo bar stays.
+ */
+export function clearToasts() {
+  if (toastBox) toastBox.replaceChildren();
+}
+
 let announcer = null;
 /**
  * Says something to screen-reader users without showing it.
@@ -872,48 +1005,103 @@ export function announce(text) {
 }
 
 let undoEl = null;
-let undoCurrent = null;
+// the removals the bar is showing: {entries: [{message, kind, many, onUndo, onCommit, done}], timer, bar, text, label}
+let undoGroup = null;
 
-/**
- * The "Undo" bar after a removal (~8 s). The removal is committed (onCommit) only when the bar
- * closes by itself, is dismissed, or a new undo bar replaces it; "Undo" calls onUndo instead.
- * Nothing is committed if the page is closed while the bar is showing (nothing is lost).
- * @param {{message: string, onUndo?: Function, onCommit?: Function, ms?: number}} o
- * @returns {{commit: Function, undo: Function}}
- */
-export function undoBar({ message, onUndo, onCommit, ms = 8000 } = {}) {
-  if (undoCurrent) undoCurrent.commit();
+function runSafely(fn) {
+  if (typeof fn !== 'function') return;
+  try { fn(); } catch (e) { setTimeout(() => { throw e; }); }
+}
+
+function liveEntries() {
+  return undoGroup ? undoGroup.entries.filter((e) => !e.done) : [];
+}
+
+// one removal: its own message; several of one kind: that kind's "N … removed"; mixed: "N things removed"
+function undoText(list) {
+  if (list.length === 1) return list[0].message;
+  const last = list[list.length - 1];
+  const sameKind = !!last.kind && list.every((e) => e.kind === last.kind);
+  return sameKind && last.many ? String(last.many(list.length)) : S.common.removedMany(list.length);
+}
+
+function paintUndo() {
+  const list = liveEntries();
+  if (!undoGroup) return;
+  if (!list.length) {
+    clearTimeout(undoGroup.timer);
+    if (undoGroup.bar.isConnected) undoGroup.bar.remove();
+    if (undoEl) undoEl.classList.remove('is-on');
+    undoGroup = null;
+    return;
+  }
+  undoGroup.text.textContent = undoText(list);
+  undoGroup.label.textContent = list.length > 1 ? S.common.undoAll : S.common.undo;
+}
+
+// "Undo (all)": newest first, so every removal goes back where it was
+function undoAllEntries() {
+  for (const entry of liveEntries().reverse()) {
+    entry.done = true;
+    runSafely(entry.onUndo);
+  }
+  paintUndo();
+}
+
+// the bar closes (time is up, or it was dismissed): oldest first
+function commitAllEntries() {
+  for (const entry of liveEntries()) {
+    entry.done = true;
+    runSafely(entry.onCommit);
+  }
+  paintUndo();
+}
+
+function makeUndoGroup() {
   if (!undoEl || !undoEl.isConnected) {
     undoEl = h('div', { class: 'undo', role: 'status', 'aria-live': 'polite' });
     bottomStack().append(undoEl);
   }
   const undoBtn = button(S.common.undo, { kind: 'quiet', icon: 'undo', attrs: { class: 'undo__btn' } });
   const closeBtn = h('button', { type: 'button', class: 'undo__close', 'aria-label': S.common.dismiss }, icon('close', { size: 18 }));
-  const bar = h('div', { class: 'undo__bar' }, h('span', { class: 'undo__text' }, message), undoBtn, closeBtn);
+  const text = h('span', { class: 'undo__text' });
+  const bar = h('div', { class: 'undo__bar' }, text, undoBtn, closeBtn);
+  undoBtn.addEventListener('click', undoAllEntries);
+  closeBtn.addEventListener('click', commitAllEntries);
   undoEl.replaceChildren(bar);
   undoEl.classList.add('is-on');
-  let done = false;
-  let timer = 0;
-  const finish = (fn) => {
-    if (done) return;
-    done = true;
-    clearTimeout(timer);
-    if (undoCurrent === api) undoCurrent = null;
-    if (bar.isConnected) {
-      undoEl.classList.remove('is-on');
-      bar.remove();
-    }
-    if (typeof fn === 'function') {
-      try { fn(); } catch (e) { setTimeout(() => { throw e; }); }
-    }
+  return { entries: [], timer: 0, bar, text, label: undoBtn.querySelector('.btn__label') };
+}
+
+/**
+ * The "Undo" bar after a removal (~8 s). A removal is committed (onCommit) only when the bar
+ * closes by itself or is dismissed; "Undo" calls onUndo instead. Removals made while the bar is
+ * showing join it — a shaky double tap or two quick removals never lose the first one's Undo:
+ * the bar then says how many ("2 functions removed." via `many(n)` when every removal has the same
+ * `kind`), "Undo all" brings them back newest first, and the bar stays ~8 s after the newest one.
+ * Nothing is committed if the page is closed while the bar is showing (nothing is lost).
+ * @param {{message: string, onUndo?: Function, onCommit?: Function, ms?: number, kind?: string,
+ *          many?: (n: number) => string}} o
+ * @returns {{commit: Function, undo: Function}} this removal only (the bar updates or closes)
+ */
+export function undoBar({ message, onUndo, onCommit, ms = 8000, kind = '', many } = {}) {
+  if (!undoGroup) undoGroup = makeUndoGroup();
+  const entry = {
+    message: String(message || ''), kind: typeof kind === 'string' ? kind : '', many: typeof many === 'function' ? many : null,
+    onUndo, onCommit, done: false,
   };
-  const api = {
+  undoGroup.entries.push(entry);
+  clearTimeout(undoGroup.timer);
+  undoGroup.timer = setTimeout(commitAllEntries, Math.max(2000, +ms || 0));
+  paintUndo();
+  const finish = (fn) => {
+    if (entry.done) return;
+    entry.done = true;
+    runSafely(fn);
+    paintUndo();
+  };
+  return {
     commit() { finish(onCommit); },
     undo() { finish(onUndo); },
   };
-  undoBtn.addEventListener('click', () => api.undo());
-  closeBtn.addEventListener('click', () => api.commit());
-  timer = setTimeout(() => api.commit(), Math.max(2000, ms));
-  undoCurrent = api;
-  return api;
 }

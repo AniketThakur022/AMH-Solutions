@@ -6,23 +6,43 @@
                                             saved", with "Copy link" and "Continue here anyway"
    • no ES-module support                 → "Please use a newer browser"
    • the app's modules fail to load or run → "This page could not start."
-   The messages are in index.html (#bootFail, one [data-boot] group per reason); this script
-   only picks one. builder/app.js hides #bootFail when it starts, unless a reason is set here. */
+   • nothing at all after 15 s (app.css shows the box by itself) → "Still loading…" (slow internet)
+   The messages are in index.html (#bootFail; [data-boot] lists the reasons each part belongs to);
+   this script only picks one. builder/app.js hides #bootFail when it starts, unless a reason is
+   set here. "Reload the page" reloads the same address (keeping a private link's #key).
+   It also switches the Google Fonts stylesheet (media="print", so it never blocks the page) to
+   all screens once it has arrived. */
 (function () {
   'use strict';
   var doc = document;
+
+  // the heading fonts: applied once they are here, never waited for
+  var fonts = doc.getElementById('fontCss');
+  if (fonts) {
+    var useFonts = function () { fonts.media = 'all'; };
+    if (fonts.sheet) useFonts();
+    else fonts.addEventListener('load', useFonts);
+  }
+
   var box = doc.getElementById('bootFail');
   if (!box) return;
+
+  function belongs(el, reason) {
+    return (' ' + (el.getAttribute('data-boot') || '') + ' ').indexOf(' ' + reason + ' ') >= 0;
+  }
 
   function show(reason) {
     box.setAttribute('data-reason', reason);
     var parts = box.querySelectorAll('[data-boot]');
-    for (var i = 0; i < parts.length; i++) parts[i].hidden = parts[i].getAttribute('data-boot') !== reason;
+    for (var i = 0; i < parts.length; i++) parts[i].hidden = !belongs(parts[i], reason);
     box.hidden = false;
     if ((' ' + box.className + ' ').indexOf(' is-on ') < 0) box.className += ' is-on';
     var loader = doc.getElementById('loader');
     if (loader) loader.hidden = true;
   }
+
+  var reload = doc.getElementById('bootReload');
+  if (reload) reload.addEventListener('click', function () { location.reload(); });
 
   function appStarted() {
     return (' ' + doc.documentElement.className + ' ').indexOf(' app-on ') >= 0;
