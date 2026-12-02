@@ -9,12 +9,29 @@
    • nothing at all after 15 s (app.css shows the box by itself) → "Still loading…" (slow internet)
    The messages are in index.html (#bootFail; [data-boot] lists the reasons each part belongs to);
    this script only picks one. builder/app.js hides #bootFail when it starts, unless a reason is
-   set here. "Reload the page" reloads the same address (keeping a private link's #key).
+   set here. "Reload the page" reloads the same address.
    It also switches the Google Fonts stylesheet (media="print", so it never blocks the page) to
-   all screens once it has arrived. */
+   all screens once it has arrived.
+   A private link (?edit=<slug>#key=<key>) is taken out of the address bar AT ONCE, before the app's
+   modules and the designs load (on a slow phone that takes seconds, and a screenshot or "share this
+   page" meanwhile would show the key): the link is kept in memory only, as window.wcmEditLink, for
+   the app's start-up hook (open-card.js), which takes it and clears it. "Copy link" of the in-app
+   box copies the address as it was opened, key included; "Reload the page" reopens it while the
+   app has not taken it yet. */
 (function () {
   'use strict';
   var doc = document;
+
+  // the address as it was opened (a private link keeps its key here, never in the address bar)
+  var startHref = location.href;
+  var privateLink = location.protocol !== 'file:'
+    && (/[?&]edit=/.test(location.search || '') || /[?&]key=/.test(location.search || '') || /key(?:=|%3[Dd])/.test(location.hash || ''));
+  if (privateLink) {
+    try {
+      Object.defineProperty(window, 'wcmEditLink', { value: startHref, writable: true, configurable: true, enumerable: false });
+      history.replaceState(null, '', location.pathname);
+    } catch (e) { /* the app's start-up takes it out a moment later */ }
+  }
 
   // the heading fonts: applied once they are here, never waited for
   var fonts = doc.getElementById('fontCss');
@@ -42,7 +59,14 @@
   }
 
   var reload = doc.getElementById('bootReload');
-  if (reload) reload.addEventListener('click', function () { location.reload(); });
+  if (reload) {
+    reload.addEventListener('click', function () {
+      // a private link the app has not taken yet is opened again (its key is needed to open the card)
+      var link = typeof window.wcmEditLink === 'string' ? window.wcmEditLink : '';
+      if (link) location.replace(link);
+      else location.reload();
+    });
+  }
 
   function appStarted() {
     return (' ' + doc.documentElement.className + ' ').indexOf(' app-on ') >= 0;
@@ -62,7 +86,7 @@
     show('inapp');
     var link = doc.getElementById('bootLink');
     var copied = doc.getElementById('bootCopied');
-    if (link) link.value = location.href;
+    if (link) link.value = startHref;
     var copy = doc.getElementById('bootCopy');
     var stay = doc.getElementById('bootStay');
     var done = function () { if (copied) copied.hidden = false; };
@@ -77,7 +101,8 @@
     if (copy) {
       copy.addEventListener('click', function () {
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(location.href).then(done, fallback);
+          // the address as it was opened: a private link's key is no longer in the address bar
+          navigator.clipboard.writeText(link ? link.value : startHref).then(done, fallback);
         } else {
           fallback();
         }

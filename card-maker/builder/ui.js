@@ -495,7 +495,9 @@ export function field(o = {}) {
   if (typeof o.onChange === 'function') {
     input.addEventListener('change', (ev) => {
       const value = input.value;
-      afterPress(() => o.onChange(value, ev));
+      // the field was given another value meanwhile (by the app, e.g. a Maps message moved into it):
+      // a late change with the old value must not undo that — a new change comes when it is left again
+      afterPress(() => { if (input.value === value) o.onChange(value, ev); });
     });
   }
 

@@ -66,15 +66,22 @@
                      return {cardId}). The first hook that returns a cardId wins.
         cardOpened(app, {id, state, media})
                      after any card opens (e.g. the quiet background checkLatest).
+        cardClosed(app, id)
+                     after the open card was closed (e.g. removed on "My cards"), so banners
+                     about it can go (added by UI-2B).
         backup(app)  "Save a backup copy" (header and save sheet); default: go to Share.
    2. The `app` object (also ctx.app) — see the `app` definition near the end of this file:
         app.showBanner(id, {message, actions: [{label, run, kind}], tone}) / app.hideBanner(id)
                      a sticky banner under the header (e.g. "You have changes guests can't
                      see yet — Save changes to my link")
-        app.block(id, {message, steps = ['share'], leave = true}) / app.unblock(id) / app.isBlocked(step)
+        app.block(id, {message, steps = ['share'], leave = true, onBlocked}) / app.unblock(id) / app.isBlocked(step)
                      while photos are being prepared: going to those steps shows the message,
-                     and leaving the page asks first (beforeunload)
+                     and leaving the page asks first (beforeunload); onBlocked(step) is called
+                     each time the family is kept from one of those steps (so the end of the
+                     work can offer "Go to Share")
         app.server / app.recheckServer() → Promise<server> / app.onServerChange(fn) → unsubscribe
+        app.loadRegistry() → Promise<registry|null>  fetches templates/templates.json again when the
+                     first try failed (a patchy start); the app and the store use it from then on
         app.onStateChange(fn) → unsubscribe     fn(state, card) after every update and card open
         app.addHomeAction(action)                the same as homeActions, at run time
         app.openCard(id, {step}) · app.newCard() · app.showHome() · app.closeCard() ·
@@ -157,6 +164,7 @@ const banners = new Map();
 const homeActions = [];
 const startupHooks = [];
 const openedHooks = [];
+const closedHooks = [];
 let backupHook = null;
 
 /* =====================================================================
@@ -209,6 +217,7 @@ function collectExtensions() {
     if (Array.isArray(m.homeActions)) m.homeActions.forEach((a) => addHomeAction(a));
     if (typeof m.startup === 'function') startupHooks.push(m.startup);
     if (typeof m.cardOpened === 'function') openedHooks.push(m.cardOpened);
+    if (typeof m.cardClosed === 'function') closedHooks.push(m.cardClosed);
     if (!backupHook && typeof m.backup === 'function') backupHook = m.backup;
   }
 }
@@ -316,6 +325,7 @@ async function syncTo(st) {
   const why = blockedMessage(target);
   if (why) {
     ui.toast(why, { tone: 'warn' });
+    noteBlocked(target);
     // return to the entry the browser came from (never leave two entries of one screen behind):
     // Forward into the blocked step → back again; Back into it → forward again
     historyMove(sameScreen(st.back) ? -1 : 1);
@@ -333,6 +343,15 @@ function blockedMessage(step) {
   return '';
 }
 
+// tells the blockers that keep the family from `step` (they may offer the step once they are done)
+function noteBlocked(step) {
+  for (const b of [...blockers.values()]) {
+    if (b.steps.has(step) && typeof b.onBlocked === 'function') {
+      try { b.onBlocked(step); } catch (e) { report(e); }
+    }
+  }
+}
+
 /**
  * Goes to a step (one history entry). Closes open sheets first (their entry is replaced).
  * @param {string} target step id
@@ -344,6 +363,7 @@ async function go(target, { history: mode = 'push' } = {}) {
   const why = blockedMessage(target);
   if (why) {
     ui.toast(why, { tone: 'warn' });
+    noteBlocked(target);
     return false;
   }
   if (view === 'step' && stepId === target) {
@@ -513,7 +533,13 @@ async function newCard() {
 /** Closes the open card (it stays saved) and forgets it as the current card. */
 async function closeCard({ forget = true } = {}) {
   await flushSave();
+  const closedId = card ? card.id : null;
   card = null;
+  if (closedId) {
+    for (const fn of closedHooks) {
+      try { fn(app, closedId); } catch (e) { report(e); }
+    }
+  }
   destroySidePreview();
   if (forget && store) await store.setSetting('currentCard', undefined);
   if (view === 'step') await showHome({ history: 'replace' });
@@ -862,6 +888,12 @@ function fitChrome() {
   const names = view === 'step' && card ? dom.cardNames : dom.homeNames;
   const em = parseFloat(getComputedStyle(dom.title).fontSize) || 20;
   if (!dom.cardsBtn.hidden && names.getBoundingClientRect().width < em * 9) dom.top.classList.add('top--wrap');
+  // banners taller than a third of the screen (large text, a long message) scroll away with the page
+  // instead of covering the form
+  if (dom.banners) {
+    dom.banners.classList.remove('banners--flow');
+    if (dom.banners.getBoundingClientRect().height > window.innerHeight / 3) dom.banners.classList.add('banners--flow');
+  }
   html.style.setProperty('--sticky-top', Math.ceil(stickyTop()) + 'px');
   if (dom.bar.hidden) {
     html.style.removeProperty('--bar-h');
@@ -1000,11 +1032,15 @@ function renderBanners() {
 /**
  * Blocks steps (and leaving the page) while something is being prepared.
  * @param {string} id
- * @param {{message?: string, steps?: string[], leave?: boolean}} [o]
+ * @param {{message?: string, steps?: string[], leave?: boolean, onBlocked?: (step: string) => void}} [o]
+ *   onBlocked: called each time the family is kept from one of `steps`
  */
-function block(id, { message = '', steps = ['share'], leave = true } = {}) {
+function block(id, { message = '', steps = ['share'], leave = true, onBlocked = null } = {}) {
   if (typeof id !== 'string' || !id) return;
-  blockers.set(id, { message: String(message || ''), steps: new Set(Array.isArray(steps) ? steps : []), leave: !!leave });
+  blockers.set(id, {
+    message: String(message || ''), steps: new Set(Array.isArray(steps) ? steps : []), leave: !!leave,
+    onBlocked: typeof onBlocked === 'function' ? onBlocked : null,
+  });
 }
 
 /** Ends a block. @param {string} id */
@@ -1448,6 +1484,7 @@ export const app = {
   unblock,
   isBlocked: (step) => !!blockedMessage(step),
   recheckServer,
+  loadRegistry: reloadRegistry,
   onServerChange(fn) {
     if (typeof fn !== 'function') return () => {};
     serverListeners.add(fn);
@@ -1485,6 +1522,20 @@ async function loadRegistry() {
   } catch (e) {
     return null;
   }
+}
+
+/**
+ * Fetches the design registry again when the first try failed (patchy internet at the start).
+ * @returns {Promise<object|null>} the registry, or null when it still cannot be loaded
+ */
+async function reloadRegistry() {
+  if (registry) return registry;
+  const r = await loadRegistry();
+  if (r && !registry) {
+    registry = r;
+    if (store && typeof store === 'object' && !store.registry) store.registry = r;
+  }
+  return registry;
 }
 
 async function firstScreen() {

@@ -1788,6 +1788,8 @@ async function reviewFixes(browser) {
     await fill(page, 'venue.mapUrl', '');
     await fill(page, 'venue.address', '');
     await fill(page, 'venue.address', SHARE_TEXT.replace(/\n/g, ' '));
+    // (wait for the app to take it, not a fixed time: under load 200 ms was sometimes too short)
+    await page.waitForFunction(() => window.__wcmApp.card.state.venue.mapUrl !== '', null, { timeout: 5000 }).catch(() => {});
     await sleep(200);
     const typedIn = { address: await valueOf(page, 'venue.address'), map: await valueOf(page, 'venue.mapUrl'), stored: (await currentState(page)).venue };
     check('FAM-10 a Maps message typed into an empty "Address" by the keyboard also goes to "Map link"',
@@ -1955,15 +1957,25 @@ async function reviewFixes(browser) {
     await page.click('.card--words .disclosure .disclosure .disclosure__btn');
     filled.push(...await fillAll());
     await waitSaved(page);
-    const was = (await frontInfo(page)) ? (await frontInfo(page)).id : 0;
-    await page.evaluate(() => window.__wcmApp.refreshPreview());
-    await waitFront(page, was);
-    const frame = await frontFrame(page);
-    const inCard = await frame.evaluate((pay) => ({ imgs: document.querySelectorAll('img[src="x"]').length, scripts: document.scripts.length, names: document.getElementById('heroNames').textContent.includes(pay.slice(0, 20)) }), PAY);
+    // (a render still waiting from the last change may swap the frame once more: read the newest one, again if
+    // the one read was retired meanwhile)
+    let inCard = null;
+    for (let attempt = 0; attempt < 3 && !inCard; attempt++) {
+      const was = (await frontInfo(page)) ? (await frontInfo(page)).id : 0;
+      await page.evaluate(() => window.__wcmApp.refreshPreview());
+      await waitFront(page, was);
+      try {
+        const frame = await frontFrame(page);
+        inCard = await frame.evaluate((pay) => ({ imgs: document.querySelectorAll('img[src="x"]').length, scripts: document.scripts.length, names: document.getElementById('heroNames').textContent.includes(pay.slice(0, 20)) }), PAY);
+      } catch (e) {
+        if (!/detached/i.test(String(e && e.message))) throw e;
+        await sleep(700);
+      }
+    }
     const inBuilder = await page.evaluate(() => ({ imgs: document.querySelectorAll('img[src="x"]').length, title: document.querySelector('.top__names--card .top__title').textContent }));
     check('ENG-14 hostile text typed into all ' + filled.length + ' text fields of steps 1–3 and 6 stays text in the builder',
       filled.length >= 40 && inBuilder.imgs === 0 && inBuilder.title.includes(HOSTILE), { n: filled.length, inBuilder });
-    check('ENG-14 …and in the preview (no image or script made from it)', inCard.imgs === 0 && inCard.names, inCard);
+    check('ENG-14 …and in the preview (no image or script made from it)', !!inCard && inCard.imgs === 0 && inCard.names, inCard);
     // no frame leak: a dozen renders later the page holds about as many documents as before
     const cdp = await ctx.newCDPSession(page);
     const docs = async () => {
