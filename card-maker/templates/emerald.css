@@ -1,0 +1,106 @@
+/* =====================================================================
+   Wedding Card Maker — design "Mughal Emerald" (templates/emerald.css)
+   Emerald and gold of a Mughal garden: jali-screen doors, a pointed
+   Mughal arch, white-marble ivory and pointed-arch section edges.
+   Token overrides of engine/card.css first; every other rule is scoped to
+   .wcm-card (the card page). The send page (body.wcm-send) only picks up
+   the tokens.
+   ===================================================================== */
+:root {
+  /* dark tones as "r, g, b" — deep emerald */
+  --d975: 2, 16, 11;
+  --d950: 4, 28, 20;
+  --d940: 5, 32, 23;
+  --d925: 6, 36, 26;
+  --d900: 7, 42, 31;
+  --d850: 9, 54, 40;
+  --d840: 9, 51, 38;
+  --d800: 11, 60, 45;
+  --d750: 13, 70, 52;
+  --door: 14, 74, 55;
+  --d700: 15, 80, 60;
+  --d600: 22, 104, 78;
+  --glow: 40, 130, 95;
+  --shade: 1, 10, 7;
+
+  --gold: #c9a24b;
+  --gold-l: #e9d398;
+  --gold-xl: #f6e8bb;
+  --gold-d: #7a5d1f;
+
+  --ivory: #fcf9f1;           /* white marble */
+  --cream: #f3ead6;
+  --sand: #ede4cf;            /* pale sandstone */
+  --quote-plain: #d9e7da;     /* pale jade */
+  --marigold: #e8b23a;
+
+  --ink: #1d2a22;
+  --ink-soft: #47584d;
+
+  /* pointed Mughal arch — mask and outline always change together */
+  --arch-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 150' preserveAspectRatio='none'%3E%3Cpath d='M0,150 V60 C0,33 21,21 39,13 C45,10 48.5,6 50,0 C51.5,6 55,10 61,13 C79,21 100,33 100,60 V150 Z'/%3E%3C/svg%3E");
+  --arch-path: "M0,150 V60 C0,33 21,21 39,13 C45,10 48.5,6 50,0 C51.5,6 55,10 61,13 C79,21 100,33 100,60 V150 Z";
+}
+
+/* ---------- cover: jali-screen doors ---------- */
+.wcm-card .gate__door {
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='0 0 40 40'%3E%3Cg fill='none' stroke='%23e9d398' stroke-opacity='.13' stroke-width='1'%3E%3Cpath d='M8 8h24v24H8z'/%3E%3Cpath d='M20 3l17 17-17 17L3 20z'/%3E%3Cpath d='M20 3V0M20 37v3M3 20H0M37 20h3'/%3E%3Ccircle cx='20' cy='20' r='4.5'/%3E%3C/g%3E%3C/svg%3E") 0 0 / 40px 40px,
+    radial-gradient(130% 55% at var(--seam, 50%) 0, rgba(var(--glow), .28), transparent 70%),
+    linear-gradient(180deg, rgb(var(--door)) 0%, rgb(var(--d850)) 45%, rgb(var(--d940)) 100%);
+}
+.wcm-card .gate__door--l { --seam: 100%; background-position: 100% 0, 0 0, 0 0; }
+.wcm-card .gate__door--r { --seam: 0%; background-position: 0 0, 0 0, 0 0; }
+.wcm-card .gate__seal { background: radial-gradient(circle at 50% 30%, rgb(var(--d600)) 0%, rgb(var(--d800)) 62%, rgb(var(--d900)) 100%); }
+
+/* ---------- section edges: pointed Mughal arches ---------- */
+.wcm-card .section::after,
+.wcm-card .hero::after,
+.wcm-card .quote::after {
+  background: var(--next, transparent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='16' viewBox='0 0 30 16'%3E%3Cpath d='M1,16 C1,9 6,6.5 10,4.8 C13,3.5 14.4,2 15,0 C15.6,2 17,3.5 20,4.8 C24,6.5 29,9 29,16 Z'/%3E%3C/svg%3E") 50% 100% / 30px 16px repeat-x;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='16' viewBox='0 0 30 16'%3E%3Cpath d='M1,16 C1,9 6,6.5 10,4.8 C13,3.5 14.4,2 15,0 C15.6,2 17,3.5 20,4.8 C24,6.5 29,9 29,16 Z'/%3E%3C/svg%3E") 50% 100% / 30px 16px repeat-x;
+}
+.wcm-card .quote::before {
+  background: var(--prev, transparent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='16' viewBox='0 0 30 16'%3E%3Cpath d='M1,0 C1,7 6,9.5 10,11.2 C13,12.5 14.4,14 15,16 C15.6,14 17,12.5 20,11.2 C24,9.5 29,7 29,0 Z'/%3E%3C/svg%3E") 50% 0 / 30px 16px repeat-x;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='16' viewBox='0 0 30 16'%3E%3Cpath d='M1,0 C1,7 6,9.5 10,11.2 C13,12.5 14.4,14 15,16 C15.6,14 17,12.5 20,11.2 C24,9.5 29,7 29,0 Z'/%3E%3C/svg%3E") 50% 0 / 30px 16px repeat-x;
+}
+
+/* ---------- cover: the small lines stay readable over the patterned doors ---------- */
+.wcm-card .gate__mandala { opacity: .2; }
+.wcm-card .gate__shubh { color: var(--gold-xl); }
+.wcm-card .gate__guest-label { color: var(--gold-l); }
+.wcm-card .gate__hint { color: rgba(245, 234, 212, .9); }
+
+/* ---------- hero lines over the photo (phones): a dark backing that follows the text block,
+   however many lines the names take, so the small lines stay readable on a bright photo ---------- */
+.wcm-card .hero__content::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 0;
+  right: 0;
+  top: -90px;
+  bottom: 0;
+  background: linear-gradient(to bottom, rgba(var(--d950), 0) 0, rgba(var(--d950), .7) 90px, rgba(var(--d950), .82) 170px, rgba(var(--d950), .9) 100%);
+  pointer-events: none;
+}
+@media (min-width: 900px) {
+  .wcm-card .hero__content::before { display: none; }
+}
+.wcm-card .hero__eyebrow,
+.wcm-card .hero__date,
+.wcm-card .hero__city { text-shadow: 0 1px 12px rgba(var(--shade), .85); }
+
+/* ---------- the blessing over a photo sits on a frosted plaque, readable on any photo ---------- */
+.wcm-card .quote__shade { background: linear-gradient(to bottom, rgba(252, 249, 241, .45) 0%, rgba(252, 249, 241, 0) 36%); }
+.wcm-card .quote:not(.quote--plain) .quote__text {
+  padding: 24px 22px 26px;
+  border-radius: 26px;
+  background: rgba(252, 249, 241, .88);
+  box-shadow: 0 0 0 1px rgba(201, 162, 75, .75), 0 0 0 5px rgba(252, 249, 241, .2), 0 20px 46px rgba(var(--shade), .32);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.wcm-card .quote:not(.quote--plain) .quote__mark { margin-top: 10px; }

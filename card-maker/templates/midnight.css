@@ -1,0 +1,129 @@
+@import url("https://fonts.googleapis.com/css2?family=Great+Vibes&family=Playfair+Display:ital,wght@0,400;0,500;1,400;1,500&display=swap");
+/* =====================================================================
+   Wedding Card Maker — design "Midnight Gold" (templates/midnight.css)
+   Midnight blue and antique gold: a starry cover with art-deco sunburst
+   doors, a plain round arch, Great Vibes script with Playfair Display.
+   Token overrides of engine/card.css first; every other rule is scoped to
+   .wcm-card (the card page). The send page (body.wcm-send) only picks up
+   the tokens and the fonts.
+   ===================================================================== */
+:root {
+  /* dark tones as "r, g, b" — night-sky navy */
+  --d975: 4, 7, 18;
+  --d950: 8, 13, 32;
+  --d940: 9, 15, 36;
+  --d925: 11, 18, 42;
+  --d900: 13, 21, 50;
+  --d850: 17, 28, 64;
+  --d840: 16, 27, 61;
+  --d800: 20, 33, 74;
+  --d750: 24, 40, 88;
+  --door: 25, 41, 92;
+  --d700: 30, 48, 104;
+  --d600: 46, 68, 140;
+  --glow: 66, 96, 170;
+  --shade: 2, 5, 14;
+
+  --gold: #c9a24b;
+  --gold-l: #ead49a;
+  --gold-xl: #f7e9bc;
+  --gold-d: #7c5d20;          /* small gold labels on ivory stay above 4.5:1 */
+
+  --ivory: #fbf8f1;
+  --cream: #f3ecdc;
+  --sand: #ece5d4;
+  --quote-plain: #dde3ef;     /* moonlight blue band */
+  --marigold: #e3c27a;
+
+  --ink: #1c2340;
+  --ink-soft: #465170;
+
+  --f-script: 'Great Vibes', 'Pinyon Script', 'Snell Roundhand', cursive;
+  --f-serif: 'Playfair Display', 'Cormorant Garamond', Georgia, 'Times New Roman', serif;
+  --f-caps: 'Cinzel', 'Playfair Display', serif;
+  --f-deva: 'Tiro Devanagari Hindi', 'Noto Serif Devanagari', 'Kohinoor Devanagari', serif;
+
+  /* plain round arch — mask and outline always change together */
+  --arch-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 150' preserveAspectRatio='none'%3E%3Cpath d='M0,150 V50 A50,50 0 0 1 100,50 V150 Z'/%3E%3C/svg%3E");
+  --arch-path: "M0,150 V50 A50,50 0 0 1 100,50 V150 Z";
+}
+
+/* ---------- type: Playfair runs larger than Cormorant at the same size ---------- */
+.wcm-card { font-size: 17.5px; }
+.wcm-card .lead { font-size: 19px; line-height: 1.65; }
+.wcm-card .lead--sm { font-size: 17.5px; }
+.wcm-card .person__parents { font-size: 15.5px; }
+.wcm-card .event__note { font-size: 16.5px; }
+.wcm-card .event__row { font-size: 16px; }
+.wcm-card .venue__addr { font-size: 18px; }
+.wcm-card .hero__city { font-size: 16.5px; }
+.wcm-card .bigdate__when { font-size: 19px; }
+.wcm-card .quote__text { font-size: clamp(22px, 5.6vw, 34px); line-height: 1.4; }
+.wcm-card .title { font-size: clamp(46px, 13vw, 78px); }
+.wcm-card .title--sm { font-size: clamp(38px, 10.5vw, 70px); }
+.wcm-card .chapter__title { font-size: 23px; }
+@media (min-width: 700px) {
+  .wcm-card { font-size: 18px; }
+  .wcm-card .lead { font-size: 20px; }
+}
+
+/* ---------- cover: deco sunburst doors under a sprinkle of stars ---------- */
+.wcm-card .gate__door {
+  background:
+    radial-gradient(circle at 23% 31%, rgba(255, 246, 220, .9) 0 1px, transparent 1.7px) 0 0 / 97px 113px,
+    radial-gradient(circle at 71% 64%, rgba(247, 233, 188, .75) 0 1.2px, transparent 2px) 0 0 / 151px 139px,
+    radial-gradient(circle at 48% 12%, rgba(255, 255, 255, .55) 0 .8px, transparent 1.4px) 0 0 / 61px 83px,
+    radial-gradient(circle at 12% 82%, rgba(234, 212, 154, .7) 0 1px, transparent 1.8px) 0 0 / 127px 171px,
+    repeating-conic-gradient(from 180deg at 100% 0, rgba(234, 212, 154, .06) 0 .45deg, transparent .45deg 6deg),
+    radial-gradient(120% 60% at 100% 0, rgba(var(--glow), .35), transparent 70%),
+    linear-gradient(180deg, rgb(var(--door)) 0%, rgb(var(--d850)) 45%, rgb(var(--d940)) 100%);
+}
+.wcm-card .gate__door--r {
+  background:
+    radial-gradient(circle at 63% 21%, rgba(255, 246, 220, .9) 0 1px, transparent 1.7px) 0 0 / 97px 113px,
+    radial-gradient(circle at 31% 58%, rgba(247, 233, 188, .75) 0 1.2px, transparent 2px) 0 0 / 151px 139px,
+    radial-gradient(circle at 82% 40%, rgba(255, 255, 255, .55) 0 .8px, transparent 1.4px) 0 0 / 61px 83px,
+    radial-gradient(circle at 44% 88%, rgba(234, 212, 154, .7) 0 1px, transparent 1.8px) 0 0 / 127px 171px,
+    repeating-conic-gradient(from 90deg at 0 0, rgba(234, 212, 154, .06) 0 .45deg, transparent .45deg 6deg),
+    radial-gradient(120% 60% at 0 0, rgba(var(--glow), .35), transparent 70%),
+    linear-gradient(180deg, rgb(var(--door)) 0%, rgb(var(--d850)) 45%, rgb(var(--d940)) 100%);
+}
+.wcm-card .gate__seal { background: radial-gradient(circle at 50% 30%, rgb(var(--d600)) 0%, rgb(var(--d800)) 62%, rgb(var(--d900)) 100%); }
+
+/* ---------- cover: the small lines stay readable over the patterned doors ---------- */
+.wcm-card .gate__mandala { opacity: .2; }
+.wcm-card .gate__shubh { color: var(--gold-xl); }
+.wcm-card .gate__guest-label { color: var(--gold-l); }
+.wcm-card .gate__hint { color: rgba(245, 234, 212, .9); }
+
+/* ---------- hero lines over the photo (phones): a dark backing that follows the text block,
+   however many lines the names take, so the small lines stay readable on a bright photo ---------- */
+.wcm-card .hero__content::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 0;
+  right: 0;
+  top: -90px;
+  bottom: 0;
+  background: linear-gradient(to bottom, rgba(var(--d950), 0) 0, rgba(var(--d950), .7) 90px, rgba(var(--d950), .82) 170px, rgba(var(--d950), .9) 100%);
+  pointer-events: none;
+}
+@media (min-width: 900px) {
+  .wcm-card .hero__content::before { display: none; }
+}
+.wcm-card .hero__eyebrow,
+.wcm-card .hero__date,
+.wcm-card .hero__city { text-shadow: 0 1px 12px rgba(var(--shade), .85); }
+
+/* ---------- the blessing over a photo sits on a frosted plaque, readable on any photo ---------- */
+.wcm-card .quote__shade { background: linear-gradient(to bottom, rgba(251, 248, 241, .45) 0%, rgba(251, 248, 241, 0) 36%); }
+.wcm-card .quote:not(.quote--plain) .quote__text {
+  padding: 24px 22px 26px;
+  border-radius: 26px;
+  background: rgba(251, 248, 241, .88);
+  box-shadow: 0 0 0 1px rgba(201, 162, 75, .75), 0 0 0 5px rgba(251, 248, 241, .2), 0 20px 46px rgba(var(--shade), .32);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.wcm-card .quote:not(.quote--plain) .quote__mark { margin-top: 10px; }
