@@ -597,11 +597,11 @@ async function mainFlow(browser, viewport) {
     await shot(page, tag + '-step3-functions', { scroll: true });
   });
 
-  await part(tag + ' steps 4, 5 and 7 (placeholders) and step 6 — design', async () => {
+  await part(tag + ' steps 4, 5 and 7 (reachable) and step 6 — design', async () => {
     for (const s of ['photos', 'music']) {
       await next(page);
       await waitStep(page, s);
-      check('placeholder step "' + s + '" is reachable', await page.isVisible('.card--placeholder'));
+      check('step "' + s + '" is reachable', await page.$eval('#form', (f) => f.getAttribute('data-step')) === s);
       await shot(page, tag + '-step' + (s === 'photos' ? 4 : 5) + '-' + s);
     }
     await next(page);
@@ -644,7 +644,7 @@ async function mainFlow(browser, viewport) {
     await shot(page, tag + '-step6-design', { scroll: true });
     await next(page);
     await waitStep(page, 'share');
-    check('placeholder step "share" is reachable; no Next on the last step', await page.isVisible('.card--placeholder')
+    check('step "share" is reachable; no Next on the last step', await page.$eval('#form', (f) => f.getAttribute('data-step')) === 'share'
       && !(await page.isVisible(desk ? '.formnav__next' : '.bar__next')));
     await shot(page, tag + '-step7-share');
   });

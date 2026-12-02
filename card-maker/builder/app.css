@@ -911,3 +911,7 @@ html[data-view="home"] .bottomstack, html.is-typing .bottomstack { bottom: calc(
   }
   .bootfail { animation-duration: 0s !important; animation-delay: 15s !important; }
 }
+
+/* ===== UI-2A (Photos, Song): rules added by UI-2A go below this line ===== */
+
+/* ===== UI-2B (Share, backups, private links, opening a backup): rules added by UI-2B go below this line ===== */

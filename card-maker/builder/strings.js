@@ -400,6 +400,11 @@ export const S = {
     share: 'Share',
     shareText: 'Placeholder: getting your invitation link and saving a backup copy will be built in this step.',
   },
+
+  // ===== UI-2A (Photos, Song): sections added by UI-2A go below this line =====
+
+  // ===== UI-2B (Share, backups, private links, opening a backup): sections added by UI-2B go below this line =====
+
 };
 
 /** The same strings as the default export (import S from './strings.js'). */
