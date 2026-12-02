@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Engine test harness</title>
+<!-- Used by tests/engine.test.js: plays the builder's part of the preview protocol with
+     generated photos and a generated tone, so the test needs no real media. -->
+</head>
+<body style="margin:0">
+<iframe id="card" title="card" src="../engine/card.html?preview" style="width:390px;height:844px;border:0"></iframe>
+<script>
+'use strict';
+window.log = [];
+window.addEventListener('message', function (e) { if (e.origin === location.origin) window.log.push(e.data); });
+
+// a photo: gradient + a big label, as a JPEG blob URL
+function makePhoto(w, h, hue, label) {
+  return new Promise(function (resolve) {
+    var c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    var x = c.getContext('2d');
+    var g = x.createLinearGradient(0, 0, w, h);
+    g.addColorStop(0, 'hsl(' + hue + ',55%,62%)');
+    g.addColorStop(1, 'hsl(' + ((hue + 60) % 360) + ',45%,30%)');
+    x.fillStyle = g; x.fillRect(0, 0, w, h);
+    x.fillStyle = 'rgba(255,255,255,.85)';
+    x.font = 'bold ' + Math.round(w / 6) + 'px sans-serif';
+    x.textAlign = 'center'; x.textBaseline = 'middle';
+    x.fillText(label, w / 2, h / 2);
+    c.toBlob(function (b) { resolve(URL.createObjectURL(b)); }, 'image/jpeg', 0.8);
+  });
+}
+// a quiet 440 Hz tone as a WAV blob URL (mono 8 kHz 16-bit)
+function makeTone(seconds) {
+  var rate = 8000, n = rate * seconds, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  function str(o, s) { for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); }
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, n * 2, true);
+  for (var i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round(Math.sin(i / rate * 2 * Math.PI * 440) * 1200), true);
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+
+window.buildConfig = async function (over) {
+  var photos = {};
+  var spec = [['p1', 900, 1350, 10], ['p2', 900, 1350, 200], ['p3', 900, 1350, 330], ['p4', 1350, 900, 120],
+              ['p5', 900, 1350, 40], ['p6', 900, 1350, 260], ['p7', 1350, 900, 80]];
+  for (var i = 0; i < spec.length; i++) {
+    var s = spec[i], url = await makePhoto(s[1], s[2], s[3], s[0]);
+    photos[s[0]] = { s: url, l: url, w: s[1], h: s[2] };
+  }
+  var cfg = {
+    side: 'bride', template: 'royal',
+    couple: { first: { name: 'Ananya', role: 'The Bride', parents: 'Daughter of Mr. A & Mrs. B', photo: 'p2' },
+              second: { name: 'Rohan', role: 'The Groom', parents: 'Son of Mr. C & Mrs. D', photo: 'p3' } },
+    invocation: '॥ श्री गणेशाय नमः ॥', shubh: '॥ शुभ विवाह ॥',
+    date: '2027-02-14T19:30:00+04:00', timeText: '', city: 'Dubai', timeZone: 'Asia/Dubai', utcOffset: '+04:00',
+    venue: { name: 'Test Venue', address: 'Street 1', mapUrl: 'javascript:alert(1)' },
+    events: [
+      { icon: 'engagement', name: 'Engagement', note: 'Rings', date: '2027-02-12', time: '6 PM', venue: 'Hall', mapUrl: 'https://maps.app.goo.gl/x' },
+      { icon: '__proto__', name: '<img src=x onerror=alert(1)>', note: '', date: '2027-02-13', time: '', venue: '', mapUrl: 'javascript:alert(2)' }
+    ],
+    rsvp: { whatsapp: '+91 98765-43210', contactName: '' },
+    guestLabel: 'A special invitation for', whatsappMessage: 'Namaste {name}\n{link}',
+    photos: photos, heroPhotos: ['p1', 'missing'], invitePhoto: 'p5',
+    quotePhoto: { tall: 'p6', wide: 'p4' }, closingPhoto: { tall: 'p1', wide: 'p7' }, widePhotos: [],
+    gallery: [{ title: 'Album <b>1</b>', layout: 'grid', note: '', photos: ['p4', 'p5', 'p6', 'p7'] },
+              { title: 'Empty', layout: 'coverflow', note: '', photos: ['missing'] }],
+    films: [], music: makeTone(40), musicStart: 12,
+    effects: { petals: true, toran: false, sparkles: true },
+    petals: [['#ffc0cb', '#c71585']],
+    texts: { inviteLead: 'Line one\nLine <two>', quote: 'Custom quote', openButton: '' }
+  };
+  return Object.assign(cfg, over || {});
+};
+
+window.render = async function (cfgOver, msgOver) {
+  var cfg = await window.buildConfig(cfgOver);
+  var css = new Blob([':root{--d800:17, 30, 66;--arch-path:"M0,150 V50 A50,50 0 0 1 100,50 V150 Z"}'], { type: 'text/css' });
+  document.getElementById('card').contentWindow.postMessage(Object.assign({
+    type: 'wcm:render', config: cfg, templateHref: URL.createObjectURL(css), inkSrc: '', cover: true, scrollY: 0, music: true
+  }, msgOver || {}), location.origin);
+};
+</script>
+</body>
+</html>
