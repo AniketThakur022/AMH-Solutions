@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<!-- The builder policy (SPEC §8.9) plus the hash of the one inline module below, so the CORE-1 modules are
+     tested under the same Content-Security-Policy as the builder. tests/core-data.test.js checks the hash. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-v8ArHRjGo1pLHHXWHmYVgfscWikMm1HWez2vQm33Dlc='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob:; frame-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'" />
+<title>CORE-1 data layer — test page</title>
+<!-- Used by tests/core-data.test.js: loads the CORE-1 modules as ES modules and exposes them as window.CORE,
+     and the fixture generator as window.WCMGen. Works under / and under /card-maker/. -->
+<script src="fixtures/gen.js"></script>
+<script type="module">
+import * as util from '../builder/util.js';
+import * as sniff from '../builder/sniff.js';
+import * as state from '../builder/state.js';
+import * as zip from '../builder/zip.js';
+import * as site from '../builder/site.js';
+import * as og from '../builder/og.js';
+window.CORE = { util, sniff, state, zip, site, og };
+document.documentElement.setAttribute('data-ready', '1');
+</script>
+</head>
+<body>
+<p>CORE-1 test page (util, sniff, state, zip, site, og).</p>
+</body>
+</html>
