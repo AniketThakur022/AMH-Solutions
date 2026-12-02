@@ -113,6 +113,14 @@ server {
     client_body_timeout 30s;
     proxy_request_buffering on;
 
+    # the card maker's first load is ~550 KB of scripts and styles: compress text for slow phones
+    # (photos and songs are already compressed; no secret is ever in a response body)
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_min_length 1024;
+    gzip_types text/css text/javascript application/javascript application/json image/svg+xml;
+
     location / {
         proxy_pass http://127.0.0.1:8000;
         proxy_set_header Host $host;
@@ -129,6 +137,10 @@ server {
     return 301 https://$host$request_uri;
 }
 ```
+
+This block was checked with nginx 1.24 (plain HTTP on a local port, same directives) in front
+of gunicorn: `nginx -t` passes, the app's own headers pass through, and text files are sent
+gzip-compressed (`builder/app.js` 66 KB → 24 KB).
 
 Caddy works as well if it buffers and limits request bodies — for Caddy 2.6 or newer that is
 `reverse_proxy 127.0.0.1:8000 { request_buffers 20MB }` with `request_body { max_size 20MB }`
