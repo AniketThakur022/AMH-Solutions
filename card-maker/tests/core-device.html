@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<!-- The builder policy (SPEC §8.9) plus the hash of the one inline module below, so the CORE-2 modules are
+     tested under the same Content-Security-Policy as the builder. tests/core-device.test.js checks the hash. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-v91JXXzXsRZqJQEKd1tSnES3B7A43WNOIbRcbK6ELGU='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob:; frame-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'" />
+<title>CORE-2 device layer — test page</title>
+<!-- Used by tests/core-device.test.js: loads the CORE-2 modules (store, media, api) and the CORE-1 modules they
+     build on as ES modules and exposes them as window.DEV; the fixture generator is window.WCMGen.
+     Works under / (static server or fixtures/mock-api.js) and under /card-maker/. -->
+<script src="fixtures/gen.js"></script>
+<script type="module">
+import * as store from '../builder/store.js';
+import * as media from '../builder/media.js';
+import * as api from '../builder/api.js';
+import * as state from '../builder/state.js';
+import * as site from '../builder/site.js';
+import * as zip from '../builder/zip.js';
+import * as util from '../builder/util.js';
+window.DEV = { store, media, api, state, site, zip, util };
+document.documentElement.setAttribute('data-ready', '1');
+</script>
+</head>
+<body>
+<p>CORE-2 test page (store, media, api).</p>
+</body>
+</html>
