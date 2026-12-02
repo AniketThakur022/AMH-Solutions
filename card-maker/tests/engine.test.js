@@ -144,6 +144,13 @@ function makeSite(config) {
     check('a second render message is ignored (one render per page load)', rendered === 1, String(rendered));
     await ctx.close();
 
+    /* 3b. a render that opens at the top still reports where it is (the builder keeps that position) */
+    ({ ctx, page, frame } = await open(null, { cover: false, scrollY: 0 }));
+    await page.waitForTimeout(500);
+    const y0 = await page.evaluate(() => window.log.filter(m => m && m.type === 'wcm:scroll').map(m => m.y));
+    check('a render that opens at the top reports scroll position 0', y0.length > 0 && y0[0] === 0, JSON.stringify(y0));
+    await ctx.close();
+
     /* 4. animate:false + anchor: final state at once, opens at the requested section */
     ({ ctx, page, frame } = await open(null, { cover: false, animate: false, anchor: 'venue', scrollY: 50 }));
     const still = await frame.evaluate(() => {
@@ -260,6 +267,26 @@ function makeSite(config) {
       await p9.waitForFunction(() => document.documentElement.getAttribute('data-ready') === '1', null, { timeout: 10000 });
       const pub = await p9.evaluate(() => ({ csp: !!document.querySelector('meta[http-equiv="Content-Security-Policy"]'), names: document.querySelector('.gate__names').textContent.replace(/\s+/g, ' ').trim() }));
       check('a published-style card renders under its own CSP with no violations', pub.csp && pub.names === 'Ananya & Rohan', JSON.stringify(pub));
+
+      // in-card links scroll without adding history entries (the phone's Back leaves the card in one press)
+      const h0 = await p9.evaluate(() => history.length);
+      await p9.click('#openBtn');
+      await p9.waitForTimeout(1200);
+      const nav = await p9.evaluate(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const links = [...document.querySelectorAll('#dock a')].map((a) => a.getAttribute('href'));
+        const out = { links, hash: '', len: 0, eventsTop: null, cueTop: null };
+        const events = document.querySelector('#dock a[href="#events"]');
+        if (events) { events.click(); await wait(1500); out.eventsTop = Math.round(document.getElementById('events').getBoundingClientRect().top); }
+        const cue = document.querySelector('a.scroll-cue');
+        if (cue) { cue.click(); await wait(1500); out.cueTop = Math.round(document.getElementById('invite').getBoundingClientRect().top); }
+        out.hash = location.hash;
+        out.len = history.length;
+        return out;
+      });
+      check('dock and scroll-cue links scroll to their section without a history entry or a #hash',
+        nav.links.includes('#events') && nav.eventsTop !== null && Math.abs(nav.eventsTop) < 4 && nav.cueTop !== null && Math.abs(nav.cueTop) < 4 &&
+        nav.hash === '' && nav.len === h0, JSON.stringify({ h0, ...nav }));
 
       await p9.goto(`http://127.0.0.1:${PORT + 1}/send.html`, { waitUntil: 'load' });
       const s0 = await p9.evaluate(() => ({ body: document.body.className, changed: !document.getElementById('changed').hidden, msg: document.getElementById('msg').value,

@@ -819,6 +819,20 @@
       return '<a href="#' + s.id + '">' + esc(s.getAttribute('data-nav')) + '</a>';
     }).join('');
     var dockLinks = $$('a', dock);
+    // in-card links (the dock, the scroll cue) scroll without a fragment navigation, so they add no
+    // history entries: the phone's Back still leaves the card (e.g. back to WhatsApp) in one press
+    if (!doc.__wcmLinks) {
+      doc.__wcmLinks = true;
+      doc.addEventListener('click', function (ev) {
+        if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+        var a = ev.target && ev.target.closest ? ev.target.closest('a[href^="#"]') : null;
+        var id = a ? a.getAttribute('href').slice(1) : '';
+        var target = id ? doc.getElementById(id) : null;
+        if (!target) return;
+        ev.preventDefault();
+        target.scrollIntoView({ block: 'start', behavior: reduceMotion ? 'auto' : 'smooth' });
+      });
+    }
 
     /* =====================================================================
        SPARKLES
@@ -1197,6 +1211,13 @@
           var ink = safeMedia(d.inkSrc);
           Array.prototype.forEach.call(doc.querySelectorAll('img.watermark'), function (im) { im.src = ink; });
         }
+        // the builder keeps the scroll position across renders: report it, including the position this
+        // render opens at (the listener is in place before the synthetic scroll below)
+        var t = 0;
+        window.addEventListener('scroll', function () {
+          if (t) return;
+          t = setTimeout(function () { t = 0; post({ type: 'wcm:scroll', y: window.pageYOffset || root.scrollTop }); }, 150);
+        }, { passive: true });
         // where the preview opens: a section (anchor) or the previous scroll position
         if (!cover) {
           var a = typeof d.anchor === 'string' && /^(invite|date|events|venue|moments|rsvp)$/.test(d.anchor) ? doc.getElementById(d.anchor) : null;
@@ -1217,11 +1238,6 @@
         var first = doc.querySelector('.hero__slide img');
         if (first && first.decode) waits.push(first.decode().catch(function () {}));
         Promise.all(waits).then(rendered, rendered);
-        var t = 0;
-        window.addEventListener('scroll', function () {
-          if (t) return;
-          t = setTimeout(function () { t = 0; post({ type: 'wcm:scroll', y: window.pageYOffset || root.scrollTop }); }, 150);
-        }, { passive: true });
       };
       // load the template stylesheet first so fonts, colours and the arch shape are right on first paint
       var link = doc.getElementById('templateCss');
