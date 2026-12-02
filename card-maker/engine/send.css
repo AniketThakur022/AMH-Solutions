@@ -4,7 +4,7 @@
   /* same dark-tone triplets as card.css, so the card's template.css recolours this page */
   --d900: 59, 11, 16; --d800: 78, 16, 22; --d700: 101, 22, 27;
   --maroon-900: rgb(var(--d900)); --maroon-800: rgb(var(--d800)); --maroon-700: rgb(var(--d700));
-  --gold: #c9a24b; --gold-l: #ead49a; --gold-d: #96712a;
+  --gold: #c9a24b; --gold-l: #ead49a; --gold-d: #7c5d20;
   --ivory: #fcf6ea; --sand: #efe0c4; --ink: #3b2418; --ink-soft: #6a4a3a;
   --f-serif: 'Cormorant Garamond', 'Times New Roman', serif;
   --f-caps: 'Cinzel', serif;
@@ -83,7 +83,7 @@ h2 { margin: 28px 0 8px; font-family: var(--f-caps); font-weight: 500; font-size
   color: var(--ivory);
   background: var(--maroon-700);
 }
-.btn--wa { background: #1f8f4e; font-size: 13.5px; min-height: 56px; }
+.btn--wa { background: #187a42; font-size: 13.5px; min-height: 56px; }
 .btn--line { color: var(--maroon-700); background: transparent; border-color: var(--maroon-700); }
 .btn:active { transform: scale(.98); }
 .status { min-height: 1.5em; margin-top: 12px; text-align: center; color: var(--maroon-700); font-style: italic; }
